@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from api.glossary_router import router as glossary_router
 from api.business_calendar_router import router as calendar_router
+from client.db_client import DatabaseClient
 from config.settings import settings
 from util.logger import setup_logging, get_logger
 
@@ -46,6 +47,11 @@ app.add_middleware(
 # 라우터 등록
 app.include_router(glossary_router)
 app.include_router(calendar_router)
+
+
+@app.on_event("shutdown")
+async def shutdown_database_pool():
+    await DatabaseClient.close_pool()
 
 
 # =============================================================================

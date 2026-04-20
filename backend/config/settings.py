@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
-from dotenv import load_dotenv, find_dotenv
+from urllib.parse import quote_plus
+
+from dotenv import find_dotenv, load_dotenv
 
 # .env 파일 로드 (프로젝트 내부 → 상위 디렉토리 순으로 탐색)
 project_root = Path(__file__).resolve().parents[1]
@@ -16,11 +18,32 @@ load_dotenv(dotenv_path=_env_path)
 
 
 @dataclass(frozen=True)
-class Neo4jConfig:
-    uri: str = field(default_factory=lambda: os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687"))
-    user: str = field(default_factory=lambda: os.getenv("NEO4J_USER", "neo4j"))
-    password: str = field(default_factory=lambda: os.getenv("NEO4J_PASSWORD", "neo4j"))
-    database: str = field(default_factory=lambda: os.getenv("NEO4J_DATABASE", "neo4j"))
+class DatabaseConfig:
+    url: str = field(default_factory=lambda: os.getenv("SUPABASE_DB_URL", ""))
+    host: str = field(default_factory=lambda: os.getenv("SUPABASE_DB_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: int(os.getenv("SUPABASE_DB_PORT", "54322")))
+    user: str = field(default_factory=lambda: os.getenv("SUPABASE_DB_USER", "postgres"))
+    password: str = field(default_factory=lambda: os.getenv("SUPABASE_DB_PASSWORD", "postgres"))
+    database: str = field(default_factory=lambda: os.getenv("SUPABASE_DB_NAME", "postgres"))
+    pool_min_size: int = field(default_factory=lambda: int(os.getenv("SUPABASE_DB_POOL_MIN_SIZE", "1")))
+    pool_max_size: int = field(default_factory=lambda: int(os.getenv("SUPABASE_DB_POOL_MAX_SIZE", "10")))
+    command_timeout_seconds: int = field(default_factory=lambda: int(os.getenv("SUPABASE_DB_COMMAND_TIMEOUT", "60")))
+
+    @property
+    def dsn(self) -> str:
+        if self.url:
+            return self.url
+
+        password = quote_plus(self.password)
+        return f"postgresql://{self.user}:{password}@{self.host}:{self.port}/{self.database}"
+
+
+@dataclass(frozen=True)
+class SupabaseConfig:
+    url: str = field(default_factory=lambda: os.getenv("SUPABASE_URL", "http://127.0.0.1:54321"))
+    anon_key: str = field(default_factory=lambda: os.getenv("SUPABASE_ANON_KEY", ""))
+    service_role_key: str = field(default_factory=lambda: os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""))
+    studio_url: str = field(default_factory=lambda: os.getenv("SUPABASE_STUDIO_URL", "http://127.0.0.1:54323"))
 
 
 @dataclass(frozen=True)
@@ -48,7 +71,8 @@ class PathConfig:
 
 @dataclass(frozen=True)
 class GlossaryConfig:
-    neo4j: Neo4jConfig = field(default_factory=Neo4jConfig)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    supabase: SupabaseConfig = field(default_factory=SupabaseConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     path: PathConfig = field(default_factory=PathConfig)
 

@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from config.settings import settings
 from service import glossary_bulk_service, glossary_manage_service
+from util.errors import ResourceConflictError, ResourceNotFoundError
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/glossary")
@@ -171,6 +172,8 @@ async def create_glossary(body: GlossaryCreate):
             description=body.description,
             type_=body.type,
         )
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         logger.error("[API] 용어집 생성 실패 | error=%s", e)
         raise HTTPException(500, f"용어집 생성 실패: {e}")
@@ -211,6 +214,8 @@ async def create_domain(body: DomainCreate):
         return await glossary_manage_service.create_new_domain(name, body.description)
     except HTTPException:
         raise
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         raise HTTPException(500, f"도메인 생성 실패: {e}")
 
@@ -223,6 +228,8 @@ async def create_owner(body: OwnerCreate):
         return await glossary_manage_service.create_new_owner(name, body.email, body.role)
     except HTTPException:
         raise
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         raise HTTPException(500, f"소유자 생성 실패: {e}")
 
@@ -235,6 +242,8 @@ async def create_tag(body: TagCreate):
         return await glossary_manage_service.create_new_tag(name, body.color)
     except HTTPException:
         raise
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         raise HTTPException(500, f"태그 생성 실패: {e}")
 
@@ -272,6 +281,8 @@ async def update_glossary(glossary_id: str, body: GlossaryUpdate):
         return result
     except HTTPException:
         raise
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         logger.error("[API] 용어집 수정 실패 | error=%s", e)
         raise HTTPException(500, f"용어집 수정 실패: {e}")
@@ -304,6 +315,7 @@ async def list_terms(
         return await glossary_manage_service.fetch_glossary_terms(
             glossary_id=glossary_id,
             search=search,
+            status=status,
         )
     except Exception as e:
         logger.error("[API] 용어 목록 조회 실패 | error=%s", e)
@@ -428,6 +440,10 @@ async def create_term(glossary_id: str, body: TermCreate):
             "tags": body.tags,
         }
         return await glossary_manage_service.create_new_term(glossary_id, term_data)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         logger.error("[API] 용어 생성 실패 | error=%s", e)
         raise HTTPException(500, f"용어 생성 실패: {e}")
@@ -471,6 +487,8 @@ async def update_term(glossary_id: str, term_id: str, body: TermUpdate):
         return result
     except HTTPException:
         raise
+    except ResourceConflictError as exc:
+        raise HTTPException(409, str(exc))
     except Exception as e:
         logger.error("[API] 용어 수정 실패 | error=%s", e)
         raise HTTPException(500, f"용어 수정 실패: {e}")

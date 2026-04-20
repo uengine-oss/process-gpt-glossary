@@ -1,750 +1,782 @@
-"""용어집 관리 서비스
-
-비즈니스 용어집 CRUD 기능을 제공합니다.
-
-주요 기능:
-- 용어집(Glossary) CRUD
-- 용어(Term) CRUD
-- 도메인/소유자/태그 관리
-"""
+"""용어집 관리 서비스."""
 
 import logging
-from typing import Optional, List
-from datetime import datetime
+from typing import Any, Optional
 
-from client.neo4j_client import Neo4jClient
+import asyncpg
+
+from client.db_client import DatabaseClient
+from util.errors import ResourceConflictError, ResourceNotFoundError
 
 
 logger = logging.getLogger(__name__)
 
 
-def get_current_timestamp() -> str:
-    """현재 시간을 ISO 형식으로 반환"""
-    return datetime.utcnow().isoformat() + "Z"
+VALID_TERM_STATUSES = {"Draft", "Pending", "Approved", "Deprecated"}
 
 
-def _normalize_unique_names(values: Optional[List[str]]) -> List[str]:
-    """이름 목록을 정리하고 중복을 제거"""
+def _normalize_unique_names(values: Optional[list[str]]) -> list[str]:
     if values is None or not isinstance(values, list):
         return []
 
-    normalized: List[str] = []
+    normalized: list[str] = []
     seen: set[str] = set()
-
     for value in values:
         if not isinstance(value, str):
             continue
-
-        cleaned = value.strip()
-        if not cleaned or cleaned in seen:
+        item = value.strip()
+        if not item:
             continue
-
-        seen.add(cleaned)
-        normalized.append(cleaned)
-
+        key = item.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(item)
     return normalized
 
 
-def _clean_collected_names(values: Optional[List[Optional[str]]]) -> List[str]:
-    """Cypher collect 결과에서 빈 값을 제거"""
-    if not values:
+def _normalize_unique_ids(values: Optional[list[str]]) -> list[str]:
+    if values is None or not isinstance(values, list):
         return []
 
-    cleaned: List[str] = []
+    normalized: list[str] = []
     seen: set[str] = set()
-
     for value in values:
         if not isinstance(value, str):
             continue
-
-        normalized = value.strip()
-        if not normalized or normalized in seen:
+        item = value.strip()
+        if not item or item in seen:
             continue
-
-        seen.add(normalized)
-        cleaned.append(normalized)
-
-    return cleaned
+        seen.add(item)
+        normalized.append(item)
+    return normalized
 
 
-def _clean_collected_tags(values: Optional[List[Optional[dict]]]) -> List[dict]:
-    """Cypher collect 결과에서 유효한 태그 객체만 반환"""
-    if not values:
+def _normalize_status(value: Optional[str]) -> str:
+    if isinstance(value, str) and value in VALID_TERM_STATUSES:
+        return value
+    return "Draft"
+
+
+def _to_glossary_payload(row: asyncpg.Record) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"] or "",
+        "type": row["type"] or "Business",
+        "termCount": row["termcount"] or 0,
+        "createdAt": row["createdat"],
+        "updatedAt": row["updatedat"],
+    }
+
+
+async def _glossary_exists(conn: asyncpg.Connection, glossary_id: str) -> bool:
+    exists = await conn.fetchval(
+        "SELECT 1 FROM public.glossaries WHERE id = $1::uuid",
+        glossary_id,
+    )
+    return bool(exists)
+
+
+async def _ensure_metadata_rows(
+    conn: asyncpg.Connection,
+    table_name: str,
+    names: list[str],
+    *,
+    description: str = "",
+    color: str = "#3498db",
+    role: str = "Owner",
+) -> list[asyncpg.Record]:
+    if not names:
         return []
 
-    cleaned: List[dict] = []
-    seen: set[str] = set()
+    if table_name == "domains":
+        await conn.execute(
+            """
+            INSERT INTO public.domains (name, description)
+            SELECT item_name, $2::text
+            FROM unnest($1::text[]) AS item_name
+            ON CONFLICT (name) DO NOTHING
+            """,
+            names,
+            description,
+        )
+        return await conn.fetch(
+            """
+            SELECT id::text AS id, name, description
+            FROM public.domains
+            WHERE name = ANY($1::text[])
+            ORDER BY name
+            """,
+            names,
+        )
 
-    for value in values:
-        if not isinstance(value, dict):
-            continue
+    if table_name == "owners":
+        await conn.execute(
+            """
+            INSERT INTO public.owners (name, email, role)
+            SELECT item_name, '', $2::text
+            FROM unnest($1::text[]) AS item_name
+            ON CONFLICT (name) DO NOTHING
+            """,
+            names,
+            role,
+        )
+        return await conn.fetch(
+            """
+            SELECT id::text AS id, name, email, role
+            FROM public.owners
+            WHERE name = ANY($1::text[])
+            ORDER BY name
+            """,
+            names,
+        )
 
-        raw_name = value.get("name")
-        if not isinstance(raw_name, str):
-            continue
+    if table_name == "tags":
+        await conn.execute(
+            """
+            INSERT INTO public.tags (name, color)
+            SELECT item_name, $2::text
+            FROM unnest($1::text[]) AS item_name
+            ON CONFLICT (name) DO NOTHING
+            """,
+            names,
+            color,
+        )
+        return await conn.fetch(
+            """
+            SELECT id::text AS id, name, color
+            FROM public.tags
+            WHERE name = ANY($1::text[])
+            ORDER BY name
+            """,
+            names,
+        )
 
-        name = raw_name.strip()
-        if not name or name in seen:
-            continue
-
-        seen.add(name)
-        cleaned.append({
-            "id": value.get("id") or name,
-            "name": name,
-            "color": value.get("color") or "#3498db",
-        })
-
-    return cleaned
-
-
-def _build_term_metadata_sync_fragment(term_var: str, term_data: dict) -> tuple[str, dict]:
-    """단일 Cypher 쿼리 안에서 메타데이터 관계를 동기화하는 fragment 생성"""
-    fragments: List[str] = []
-    params: dict = {}
-
-    relation_specs = [
-        {
-            "field_name": "domains",
-            "param_name": "domains",
-            "delete_alias": "__cy_domain_rel__",
-            "relation_type": "BELONGS_TO_DOMAIN",
-            "node_label": "Domain",
-            "node_alias": "__cy_domain__",
-            "on_create_set": "ON CREATE SET __cy_domain__.description = ''",
-        },
-        {
-            "field_name": "owners",
-            "param_name": "owners",
-            "delete_alias": "__cy_owner_rel__",
-            "relation_type": "OWNED_BY",
-            "node_label": "Owner",
-            "node_alias": "__cy_owner__",
-            "on_create_set": "ON CREATE SET __cy_owner__.email = '', __cy_owner__.role = 'Owner'",
-        },
-        {
-            "field_name": "reviewers",
-            "param_name": "reviewers",
-            "delete_alias": "__cy_reviewer_rel__",
-            "relation_type": "REVIEWED_BY",
-            "node_label": "Owner",
-            "node_alias": "__cy_reviewer__",
-            "on_create_set": "ON CREATE SET __cy_reviewer__.email = '', __cy_reviewer__.role = 'Reviewer'",
-        },
-        {
-            "field_name": "tags",
-            "param_name": "tags",
-            "delete_alias": "__cy_tag_rel__",
-            "relation_type": "HAS_TAG",
-            "node_label": "Tag",
-            "node_alias": "__cy_tag__",
-            "on_create_set": "ON CREATE SET __cy_tag__.color = '#3498db'",
-        },
-    ]
-
-    for spec in relation_specs:
-        raw_values = term_data.get(spec["field_name"])
-        if raw_values is None:
-            continue
-
-        params[spec["param_name"]] = _normalize_unique_names(raw_values)
-        fragments.extend([
-            f"WITH {term_var}",
-            f"OPTIONAL MATCH ({term_var})-[{spec['delete_alias']}:{spec['relation_type']}]->(:{spec['node_label']})",
-            f"DELETE {spec['delete_alias']}",
-            f"WITH {term_var}",
-            f"FOREACH (item_name IN ${spec['param_name']} |",
-            f"    MERGE ({spec['node_alias']}:{spec['node_label']} {{name: item_name}})",
-            f"    {spec['on_create_set']}",
-            f"    MERGE ({term_var})-[:{spec['relation_type']}]->({spec['node_alias']})",
-            ")",
-        ])
-
-    return ("\n".join(fragments), params)
+    raise RuntimeError(f"지원하지 않는 메타데이터 테이블: {table_name}")
 
 
-# =============================================================================
-# 용어집(Glossary) CRUD
-# =============================================================================
+async def _replace_links(
+    conn: asyncpg.Connection,
+    link_table: str,
+    term_id: str,
+    id_column: str,
+    item_ids: list[str],
+) -> None:
+    await conn.execute(f"DELETE FROM public.{link_table} WHERE term_id = $1::uuid", term_id)
+    if not item_ids:
+        return
+    await conn.executemany(
+        f"INSERT INTO public.{link_table} (term_id, {id_column}) VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
+        [(term_id, item_id) for item_id in item_ids],
+    )
 
-async def fetch_all_glossaries() -> dict:
-    """모든 용어집 목록 조회
-    
-    Returns:
-        {"glossaries": [...]}
-    """
-    query = """
-        MATCH (__cy_g__:Glossary)
-        OPTIONAL MATCH (__cy_g__)-[:HAS_TERM]->(__cy_t__:Term)
-        WITH __cy_g__, count(__cy_t__) as termCount
-        RETURN 
-            elementId(__cy_g__) as id,
-            __cy_g__.name as name,
-            __cy_g__.description as description,
-            __cy_g__.type as type,
-            __cy_g__.created_at as createdAt,
-            __cy_g__.updated_at as updatedAt,
-            termCount
-        ORDER BY __cy_g__.name
-    """
-    
-    client = Neo4jClient()
+
+async def sync_term_relationships(
+    conn: asyncpg.Connection,
+    glossary_id: str,
+    term_id: str,
+    *,
+    domains: Optional[list[str]] = None,
+    owners: Optional[list[str]] = None,
+    reviewers: Optional[list[str]] = None,
+    tags: Optional[list[str]] = None,
+    related_terms: Optional[list[str]] = None,
+) -> None:
+    if domains is not None:
+        domain_rows = await _ensure_metadata_rows(conn, "domains", _normalize_unique_names(domains))
+        await _replace_links(conn, "term_domains", term_id, "domain_id", [row["id"] for row in domain_rows])
+
+    if owners is not None:
+        owner_rows = await _ensure_metadata_rows(conn, "owners", _normalize_unique_names(owners), role="Owner")
+        await _replace_links(conn, "term_owners", term_id, "owner_id", [row["id"] for row in owner_rows])
+
+    if reviewers is not None:
+        reviewer_rows = await _ensure_metadata_rows(conn, "owners", _normalize_unique_names(reviewers), role="Reviewer")
+        await _replace_links(conn, "term_reviewers", term_id, "owner_id", [row["id"] for row in reviewer_rows])
+
+    if tags is not None:
+        tag_rows = await _ensure_metadata_rows(conn, "tags", _normalize_unique_names(tags))
+        await _replace_links(conn, "term_tags", term_id, "tag_id", [row["id"] for row in tag_rows])
+
+    if related_terms is not None:
+        requested_ids = _normalize_unique_ids(related_terms)
+        requested_ids = [item_id for item_id in requested_ids if item_id != term_id]
+        await conn.execute(
+            """
+            DELETE FROM public.term_related_terms
+            WHERE term_id = $1::uuid OR related_term_id = $1::uuid
+            """,
+            term_id,
+        )
+        if requested_ids:
+            rows = await conn.fetch(
+                """
+                SELECT id::text AS id
+                FROM public.terms
+                WHERE glossary_id = $1::uuid
+                  AND id::text = ANY($2::text[])
+                """,
+                glossary_id,
+                requested_ids,
+            )
+            pairs: list[tuple[str, str]] = []
+            for row in rows:
+                left_id, right_id = sorted([term_id, row["id"]])
+                pairs.append((left_id, right_id))
+            if pairs:
+                await conn.executemany(
+                    """
+                    INSERT INTO public.term_related_terms (term_id, related_term_id)
+                    VALUES ($1::uuid, $2::uuid)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    pairs,
+                )
+
+
+async def insert_term_record(conn: asyncpg.Connection, glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+    if not await _glossary_exists(conn, glossary_id):
+        raise ResourceNotFoundError("용어집을 찾을 수 없습니다.")
+
+    name = (term_data.get("name") or "").strip()
+    if not name:
+        raise RuntimeError("용어 이름을 입력해주세요.")
+
     try:
-        result = await client.execute_queries([query])
-        glossaries = []
-        for record in result[0] if result else []:
-            glossaries.append({
-                "id": record["id"],
-                "name": record["name"],
-                "description": record.get("description", ""),
-                "type": record.get("type", "Business"),
-                "termCount": record.get("termCount", 0),
-                "createdAt": record.get("createdAt"),
-                "updatedAt": record.get("updatedAt"),
-            })
-        return {"glossaries": glossaries}
-    finally:
-        await client.close()
+        row = await conn.fetchrow(
+            """
+            INSERT INTO public.terms (
+                glossary_id,
+                name,
+                description,
+                status,
+                synonyms,
+                batch_id
+            )
+            VALUES (
+                $1::uuid,
+                $2::text,
+                $3::text,
+                $4::text,
+                $5::text[],
+                NULLIF($6::text, '')::uuid
+            )
+            RETURNING id::text AS id, name
+            """,
+            glossary_id,
+            name,
+            term_data.get("description") or "",
+            _normalize_status(term_data.get("status")),
+            _normalize_unique_names(term_data.get("synonyms")),
+            term_data.get("batch_id") or "",
+        )
+    except asyncpg.UniqueViolationError as exc:
+        raise ResourceConflictError("동일한 이름의 용어가 이미 존재합니다.") from exc
+
+    await sync_term_relationships(
+        conn,
+        glossary_id,
+        row["id"],
+        domains=term_data.get("domains", []),
+        owners=term_data.get("owners", []),
+        reviewers=term_data.get("reviewers", []),
+        tags=term_data.get("tags", []),
+        related_terms=term_data.get("relatedTerms", []),
+    )
+    return {"id": row["id"], "name": row["name"], "message": "용어가 생성되었습니다."}
 
 
-async def create_new_glossary(name: str, description: str, type_: str) -> dict:
-    """용어집 생성
-    
-    Returns:
-        생성된 용어집 정보
-    """
-    timestamp = get_current_timestamp()
-    
-    query = {
-        "query": """
-            CREATE (__cy_g__:Glossary {
-                name: $name,
-                description: $description,
-                type: $type,
-                created_at: $timestamp,
-                updated_at: $timestamp
-            })
-            RETURN elementId(__cy_g__) as id, __cy_g__.name as name
-        """,
-        "parameters": {
-            "name": name,
-            "description": description,
-            "type": type_,
-            "timestamp": timestamp,
+async def _fetch_term_related_payloads(
+    conn: asyncpg.Connection,
+    term_ids: list[str],
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    payloads = {
+        term_id: {
+            "domains": [],
+            "owners": [],
+            "reviewers": [],
+            "tags": [],
+            "relatedTerms": [],
         }
+        for term_id in term_ids
     }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            record = result[0][0]
-            return {
-                "id": record["id"],
-                "name": record["name"],
-                "message": "용어집이 생성되었습니다."
-            }
-        raise RuntimeError("용어집 생성 실패")
-    finally:
-        await client.close()
+    if not term_ids:
+        return payloads
 
-
-async def fetch_glossary_by_id(glossary_id: str) -> dict:
-    """용어집 상세 조회
-    
-    Returns:
-        용어집 정보
-    """
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)
-            WHERE elementId(__cy_g__) = $glossary_id
-            OPTIONAL MATCH (__cy_g__)-[:HAS_TERM]->(__cy_t__:Term)
-            WITH __cy_g__, count(__cy_t__) as termCount
-            RETURN 
-                elementId(__cy_g__) as id,
-                __cy_g__.name as name,
-                __cy_g__.description as description,
-                __cy_g__.type as type,
-                __cy_g__.created_at as createdAt,
-                __cy_g__.updated_at as updatedAt,
-                termCount
+    domain_rows = await conn.fetch(
+        """
+        SELECT td.term_id::text AS term_id, d.id::text AS id, d.name
+        FROM public.term_domains td
+        JOIN public.domains d ON d.id = td.domain_id
+        WHERE td.term_id::text = ANY($1::text[])
+        ORDER BY d.name
         """,
-        "parameters": {"glossary_id": glossary_id}
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            record = result[0][0]
-            return {
-                "id": record["id"],
-                "name": record["name"],
-                "description": record.get("description", ""),
-                "type": record.get("type", "Business"),
-                "termCount": record.get("termCount", 0),
-                "createdAt": record.get("createdAt"),
-                "updatedAt": record.get("updatedAt"),
+        term_ids,
+    )
+    for row in domain_rows:
+        payloads[row["term_id"]]["domains"].append({"id": row["id"], "name": row["name"]})
+
+    owner_rows = await conn.fetch(
+        """
+        SELECT tr.term_id::text AS term_id, o.id::text AS id, o.name, o.email
+        FROM public.term_owners tr
+        JOIN public.owners o ON o.id = tr.owner_id
+        WHERE tr.term_id::text = ANY($1::text[])
+        ORDER BY o.name
+        """,
+        term_ids,
+    )
+    for row in owner_rows:
+        payloads[row["term_id"]]["owners"].append({"id": row["id"], "name": row["name"], "email": row["email"] or ""})
+
+    reviewer_rows = await conn.fetch(
+        """
+        SELECT tr.term_id::text AS term_id, o.id::text AS id, o.name, o.email
+        FROM public.term_reviewers tr
+        JOIN public.owners o ON o.id = tr.owner_id
+        WHERE tr.term_id::text = ANY($1::text[])
+        ORDER BY o.name
+        """,
+        term_ids,
+    )
+    for row in reviewer_rows:
+        payloads[row["term_id"]]["reviewers"].append({"id": row["id"], "name": row["name"], "email": row["email"] or ""})
+
+    tag_rows = await conn.fetch(
+        """
+        SELECT tt.term_id::text AS term_id, t.id::text AS id, t.name, t.color
+        FROM public.term_tags tt
+        JOIN public.tags t ON t.id = tt.tag_id
+        WHERE tt.term_id::text = ANY($1::text[])
+        ORDER BY t.name
+        """,
+        term_ids,
+    )
+    for row in tag_rows:
+        payloads[row["term_id"]]["tags"].append({"id": row["id"], "name": row["name"], "color": row["color"] or "#3498db"})
+
+    related_rows = await conn.fetch(
+        """
+        SELECT
+            tr.term_id::text AS left_id,
+            left_term.name AS left_name,
+            tr.related_term_id::text AS right_id,
+            right_term.name AS right_name
+        FROM public.term_related_terms tr
+        JOIN public.terms left_term ON left_term.id = tr.term_id
+        JOIN public.terms right_term ON right_term.id = tr.related_term_id
+        WHERE tr.term_id::text = ANY($1::text[])
+           OR tr.related_term_id::text = ANY($1::text[])
+        ORDER BY left_term.name, right_term.name
+        """,
+        term_ids,
+    )
+    for row in related_rows:
+        left_id = row["left_id"]
+        right_id = row["right_id"]
+        if left_id in payloads:
+            payloads[left_id]["relatedTerms"].append({"id": right_id, "name": row["right_name"]})
+        if right_id in payloads:
+            payloads[right_id]["relatedTerms"].append({"id": left_id, "name": row["left_name"]})
+
+    return payloads
+
+
+async def _term_payloads_from_rows(
+    conn: asyncpg.Connection,
+    rows: list[asyncpg.Record],
+) -> list[dict[str, Any]]:
+    term_ids = [row["id"] for row in rows]
+    related_payloads = await _fetch_term_related_payloads(conn, term_ids)
+    payloads: list[dict[str, Any]] = []
+    for row in rows:
+        related = related_payloads.get(row["id"], {})
+        payloads.append(
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "description": row["description"] or "",
+                "status": row["status"] or "Draft",
+                "synonyms": row["synonyms"] or [],
+                "domains": related.get("domains", []),
+                "owners": related.get("owners", []),
+                "reviewers": related.get("reviewers", []),
+                "tags": related.get("tags", []),
+                "relatedTerms": related.get("relatedTerms", []),
+                "glossaryId": row["glossaryid"],
+                "glossaryName": row["glossaryname"],
+                "createdAt": row["createdat"],
+                "updatedAt": row["updatedat"],
             }
-        return None
-    finally:
-        await client.close()
+        )
+    return payloads
+
+
+async def fetch_all_glossaries() -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT
+                g.id::text AS id,
+                g.name,
+                g.description,
+                g.type,
+                g.created_at AS createdAt,
+                g.updated_at AS updatedAt,
+                COUNT(t.id)::int AS termCount
+            FROM public.glossaries g
+            LEFT JOIN public.terms t ON t.glossary_id = g.id
+            GROUP BY g.id
+            ORDER BY g.name
+            """
+        )
+    return {"glossaries": [_to_glossary_payload(row) for row in rows]}
+
+
+async def create_new_glossary(name: str, description: str, type_: str) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO public.glossaries (name, description, type)
+                VALUES ($1::text, $2::text, $3::text)
+                RETURNING id::text AS id, name
+                """,
+                name.strip(),
+                description or "",
+                type_ or "Business",
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ResourceConflictError("동일한 이름의 용어집이 이미 존재합니다.") from exc
+    if row is None:
+        raise RuntimeError("용어집 생성 실패")
+    return {"id": row["id"], "name": row["name"], "message": "용어집이 생성되었습니다."}
+
+
+async def fetch_glossary_by_id(glossary_id: str) -> Optional[dict[str, Any]]:
+    async with DatabaseClient.connection() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT
+                g.id::text AS id,
+                g.name,
+                g.description,
+                g.type,
+                g.created_at AS createdAt,
+                g.updated_at AS updatedAt,
+                COUNT(t.id)::int AS termCount
+            FROM public.glossaries g
+            LEFT JOIN public.terms t ON t.glossary_id = g.id
+            WHERE g.id = $1::uuid
+            GROUP BY g.id
+            """,
+            glossary_id,
+        )
+    return _to_glossary_payload(row) if row else None
 
 
 async def update_glossary_info(
     glossary_id: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
-    type_: Optional[str] = None
-) -> dict:
-    """용어집 수정
-    
-    Returns:
-        수정 결과
-    """
-    set_clauses = ["__cy_g__.updated_at = $timestamp"]
-    params = {"glossary_id": glossary_id, "timestamp": get_current_timestamp()}
-    
+    type_: Optional[str] = None,
+) -> dict[str, Any]:
+    set_clauses = ["updated_at = timezone('utc', now())"]
+    params: list[Any] = [glossary_id]
+
     if name is not None:
-        set_clauses.append("__cy_g__.name = $name")
-        params["name"] = name
+        params.append(name.strip())
+        set_clauses.append(f"name = ${len(params)}::text")
     if description is not None:
-        set_clauses.append("__cy_g__.description = $description")
-        params["description"] = description
+        params.append(description)
+        set_clauses.append(f"description = ${len(params)}::text")
     if type_ is not None:
-        set_clauses.append("__cy_g__.type = $type")
-        params["type"] = type_
-    
-    query = {
-        "query": f"""
-            MATCH (__cy_g__:Glossary)
-            WHERE elementId(__cy_g__) = $glossary_id
-            SET {', '.join(set_clauses)}
-            RETURN elementId(__cy_g__) as id
-        """,
-        "parameters": params
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            return {"message": "용어집이 수정되었습니다.", "updated": True}
+        params.append(type_)
+        set_clauses.append(f"type = ${len(params)}::text")
+
+    async with DatabaseClient.connection() as conn:
+        try:
+            row = await conn.fetchrow(
+                f"""
+                UPDATE public.glossaries
+                SET {", ".join(set_clauses)}
+                WHERE id = $1::uuid
+                RETURNING id::text AS id
+                """,
+                *params,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ResourceConflictError("동일한 이름의 용어집이 이미 존재합니다.") from exc
+
+    if row is None:
         return {"message": "용어집을 찾을 수 없습니다.", "updated": False}
-    finally:
-        await client.close()
+    return {"message": "용어집이 수정되었습니다.", "updated": True}
 
 
-async def delete_glossary_by_id(glossary_id: str) -> dict:
-    """용어집 삭제
-    
-    Returns:
-        삭제 결과
-    """
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)
-            WHERE elementId(__cy_g__) = $glossary_id
-            OPTIONAL MATCH (__cy_g__)-[:HAS_TERM]->(__cy_t__:Term)
-            DETACH DELETE __cy_g__, __cy_t__
-            RETURN count(*) as deleted
-        """,
-        "parameters": {"glossary_id": glossary_id}
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        return {"message": "용어집이 삭제되었습니다.", "deleted": True}
-    finally:
-        await client.close()
+async def delete_glossary_by_id(glossary_id: str) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        row = await conn.fetchrow(
+            """
+            DELETE FROM public.glossaries
+            WHERE id = $1::uuid
+            RETURNING id::text AS id
+            """,
+            glossary_id,
+        )
+    return {"message": "용어집이 삭제되었습니다.", "deleted": row is not None}
 
-
-# =============================================================================
-# 용어(Term) CRUD
-# =============================================================================
 
 async def fetch_glossary_terms(
     glossary_id: str,
     search: Optional[str] = None,
-    limit: int = 100
-) -> dict:
-    """용어 목록 조회
-    
-    Returns:
-        {"terms": [...]}
-    """
-    params = {"glossary_id": glossary_id, "limit": limit}
-    where_clause = "elementId(__cy_g__) = $glossary_id"
-    
+    limit: int = 100,
+    status: Optional[str] = None,
+) -> dict[str, Any]:
+    where_clauses = ["t.glossary_id = $1::uuid"]
+    params: list[Any] = [glossary_id]
+
     if search:
-        where_clause += " AND (toLower(__cy_t__.name) CONTAINS toLower($search))"
-        params["search"] = search
-    
-    query = {
-        "query": f"""
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term)
-            WHERE {where_clause}
-            OPTIONAL MATCH (__cy_t__)-[:BELONGS_TO_DOMAIN]->(__cy_d__:Domain)
-            OPTIONAL MATCH (__cy_t__)-[:HAS_TAG]->(__cy_tag__:Tag)
-            OPTIONAL MATCH (__cy_t__)-[:OWNED_BY]->(__cy_o__:Owner)
-            OPTIONAL MATCH (__cy_t__)-[:REVIEWED_BY]->(__cy_r__:Owner)
-            RETURN 
-                elementId(__cy_t__) as id,
-                __cy_t__.name as name,
-                __cy_t__.description as description,
-                __cy_t__.status as status,
-                __cy_t__.synonyms as synonyms,
-                collect(DISTINCT __cy_d__.name) as domains,
-                collect(DISTINCT CASE
-                    WHEN __cy_tag__ IS NULL THEN NULL
-                    ELSE {{
-                        id: elementId(__cy_tag__),
-                        name: __cy_tag__.name,
-                        color: coalesce(__cy_tag__.color, '#3498db')
-                    }}
-                END) as tags,
-                collect(DISTINCT __cy_o__.name) as owners,
-                collect(DISTINCT __cy_r__.name) as reviewers
-            ORDER BY __cy_t__.name
-            LIMIT $limit
-        """,
-        "parameters": params
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        terms = []
-        for record in result[0] if result else []:
-            terms.append({
-                "id": record["id"],
-                "name": record["name"],
-                "description": record.get("description", ""),
-                "status": record.get("status", "Draft"),
-                "synonyms": record.get("synonyms", []),
-                "domains": _clean_collected_names(record.get("domains")),
-                "tags": _clean_collected_tags(record.get("tags")),
-                "owners": _clean_collected_names(record.get("owners")),
-                "reviewers": _clean_collected_names(record.get("reviewers")),
-            })
-        return {"terms": terms}
-    finally:
-        await client.close()
+        params.append(f"%{search.strip().lower()}%")
+        where_clauses.append(f"LOWER(t.name) LIKE ${len(params)}::text")
+
+    if status:
+        params.append(status)
+        where_clauses.append(f"t.status = ${len(params)}::text")
+
+    params.append(limit)
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT
+                t.id::text AS id,
+                t.name,
+                t.description,
+                t.status,
+                t.synonyms,
+                t.created_at AS createdAt,
+                t.updated_at AS updatedAt,
+                g.id::text AS glossaryId,
+                g.name AS glossaryName
+            FROM public.terms t
+            JOIN public.glossaries g ON g.id = t.glossary_id
+            WHERE {" AND ".join(where_clauses)}
+            ORDER BY t.name
+            LIMIT ${len(params)}::int
+            """,
+            *params,
+        )
+        payloads = await _term_payloads_from_rows(conn, rows)
+    return {"terms": payloads}
 
 
-async def create_new_term(glossary_id: str, term_data: dict) -> dict:
-    """용어 생성
-    
-    Returns:
-        생성된 용어 정보
-    """
-    timestamp = get_current_timestamp()
-    name = term_data.get("name", "")
-    description = term_data.get("description", "")
-    status = term_data.get("status", "Draft")
-    synonyms = _normalize_unique_names(term_data.get("synonyms"))
-    batch_id = term_data.get("batch_id")
-    metadata_fragment, metadata_params = _build_term_metadata_sync_fragment("__cy_t__", {
-        "domains": term_data.get("domains", []),
-        "owners": term_data.get("owners", []),
-        "reviewers": term_data.get("reviewers", []),
-        "tags": term_data.get("tags", []),
-    })
-    
-    query = {
-        "query": f"""
-            MATCH (__cy_g__:Glossary)
-            WHERE elementId(__cy_g__) = $glossary_id
-            CREATE (__cy_g__)-[:HAS_TERM]->(__cy_t__:Term {{
-                name: $name,
-                description: $description,
-                status: $status,
-                synonyms: $synonyms,
-                batch_id: $batch_id,
-                created_at: $timestamp,
-                updated_at: $timestamp
-            }})
-            {metadata_fragment}
-            RETURN elementId(__cy_t__) as id, __cy_t__.name as name
-        """,
-        "parameters": {
-            "glossary_id": glossary_id,
-            "name": name,
-            "description": description,
-            "status": status,
-            "synonyms": synonyms,
-            "batch_id": batch_id,
-            "timestamp": timestamp,
-            **metadata_params,
-        }
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            record = result[0][0]
-            return {
-                "id": record["id"],
-                "name": record["name"],
-                "message": "용어가 생성되었습니다."
-            }
-        raise RuntimeError("용어 생성 실패")
-    finally:
-        await client.close()
+async def create_new_term(glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        async with conn.transaction():
+            return await insert_term_record(conn, glossary_id, term_data)
 
 
-async def fetch_term_by_id(glossary_id: str, term_id: str) -> dict:
-    """용어 상세 조회
-    
-    Returns:
-        용어 정보
-    """
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term)
-            WHERE elementId(__cy_g__) = $glossary_id
-              AND elementId(__cy_t__) = $term_id
-            OPTIONAL MATCH (__cy_t__)-[:BELONGS_TO_DOMAIN]->(__cy_d__:Domain)
-            OPTIONAL MATCH (__cy_t__)-[:HAS_TAG]->(__cy_tag__:Tag)
-            OPTIONAL MATCH (__cy_t__)-[:OWNED_BY]->(__cy_o__:Owner)
-            OPTIONAL MATCH (__cy_t__)-[:REVIEWED_BY]->(__cy_r__:Owner)
-            RETURN 
-                elementId(__cy_t__) as id,
-                __cy_t__.name as name,
-                __cy_t__.description as description,
-                __cy_t__.status as status,
-                __cy_t__.synonyms as synonyms,
-                collect(DISTINCT __cy_d__.name) as domains,
-                collect(DISTINCT CASE
-                    WHEN __cy_tag__ IS NULL THEN NULL
-                    ELSE {
-                        id: elementId(__cy_tag__),
-                        name: __cy_tag__.name,
-                        color: coalesce(__cy_tag__.color, '#3498db')
-                    }
-                END) as tags,
-                collect(DISTINCT __cy_o__.name) as owners,
-                collect(DISTINCT __cy_r__.name) as reviewers
-        """,
-        "parameters": {"glossary_id": glossary_id, "term_id": term_id}
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            record = result[0][0]
-            return {
-                "id": record["id"],
-                "name": record["name"],
-                "description": record.get("description", ""),
-                "status": record.get("status", "Draft"),
-                "synonyms": record.get("synonyms", []),
-                "domains": _clean_collected_names(record.get("domains")),
-                "tags": _clean_collected_tags(record.get("tags")),
-                "owners": _clean_collected_names(record.get("owners")),
-                "reviewers": _clean_collected_names(record.get("reviewers")),
-            }
-        return None
-    finally:
-        await client.close()
+async def fetch_term_by_id(glossary_id: str, term_id: str) -> Optional[dict[str, Any]]:
+    async with DatabaseClient.connection() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT
+                t.id::text AS id,
+                t.name,
+                t.description,
+                t.status,
+                t.synonyms,
+                t.created_at AS createdAt,
+                t.updated_at AS updatedAt,
+                g.id::text AS glossaryId,
+                g.name AS glossaryName
+            FROM public.terms t
+            JOIN public.glossaries g ON g.id = t.glossary_id
+            WHERE t.glossary_id = $1::uuid
+              AND t.id = $2::uuid
+            """,
+            glossary_id,
+            term_id,
+        )
+        if row is None:
+            return None
+        payloads = await _term_payloads_from_rows(conn, [row])
+    return payloads[0] if payloads else None
 
 
-async def update_term_info(glossary_id: str, term_id: str, term_data: dict) -> dict:
-    """용어 수정
-    
-    Returns:
-        수정 결과
-    """
-    set_clauses = ["__cy_t__.updated_at = $timestamp"]
-    params = {"glossary_id": glossary_id, "term_id": term_id, "timestamp": get_current_timestamp()}
-    
+async def update_term_info(glossary_id: str, term_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+    set_clauses = ["updated_at = timezone('utc', now())"]
+    params: list[Any] = [glossary_id, term_id]
+
     if term_data.get("name") is not None:
-        set_clauses.append("__cy_t__.name = $name")
-        params["name"] = term_data["name"]
+        params.append((term_data.get("name") or "").strip())
+        set_clauses.append(f"name = ${len(params)}::text")
     if term_data.get("description") is not None:
-        set_clauses.append("__cy_t__.description = $description")
-        params["description"] = term_data["description"]
+        params.append(term_data.get("description") or "")
+        set_clauses.append(f"description = ${len(params)}::text")
     if term_data.get("status") is not None:
-        set_clauses.append("__cy_t__.status = $status")
-        params["status"] = term_data["status"]
+        params.append(_normalize_status(term_data.get("status")))
+        set_clauses.append(f"status = ${len(params)}::text")
     if term_data.get("synonyms") is not None:
-        set_clauses.append("__cy_t__.synonyms = $synonyms")
-        params["synonyms"] = _normalize_unique_names(term_data["synonyms"])
+        params.append(_normalize_unique_names(term_data.get("synonyms")))
+        set_clauses.append(f"synonyms = ${len(params)}::text[]")
 
-    metadata_fragment, metadata_params = _build_term_metadata_sync_fragment("__cy_t__", term_data)
-    
-    query = {
-        "query": f"""
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term)
-            WHERE elementId(__cy_g__) = $glossary_id
-              AND elementId(__cy_t__) = $term_id
-            SET {', '.join(set_clauses)}
-            {metadata_fragment}
-            RETURN elementId(__cy_t__) as id
-        """,
-        "parameters": {
-            **params,
-            **metadata_params,
-        }
+    async with DatabaseClient.connection() as conn:
+        async with conn.transaction():
+            try:
+                row = await conn.fetchrow(
+                    f"""
+                    UPDATE public.terms
+                    SET {", ".join(set_clauses)}
+                    WHERE glossary_id = $1::uuid
+                      AND id = $2::uuid
+                    RETURNING id::text AS id
+                    """,
+                    *params,
+                )
+            except asyncpg.UniqueViolationError as exc:
+                raise ResourceConflictError("동일한 이름의 용어가 이미 존재합니다.") from exc
+
+            if row is None:
+                return {"message": "용어를 찾을 수 없습니다.", "updated": False}
+
+            await sync_term_relationships(
+                conn,
+                glossary_id,
+                term_id,
+                domains=term_data.get("domains"),
+                owners=term_data.get("owners"),
+                reviewers=term_data.get("reviewers"),
+                tags=term_data.get("tags"),
+                related_terms=term_data.get("relatedTerms"),
+            )
+    return {"message": "용어가 수정되었습니다.", "updated": True}
+
+
+async def delete_term_by_id(glossary_id: str, term_id: str) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        row = await conn.fetchrow(
+            """
+            DELETE FROM public.terms
+            WHERE glossary_id = $1::uuid
+              AND id = $2::uuid
+            RETURNING id::text AS id
+            """,
+            glossary_id,
+            term_id,
+        )
+    return {"message": "용어가 삭제되었습니다.", "deleted": row is not None}
+
+
+async def fetch_all_domains() -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT d.id::text AS id, d.name, d.description, COUNT(td.term_id)::int AS termCount
+            FROM public.domains d
+            LEFT JOIN public.term_domains td ON td.domain_id = d.id
+            GROUP BY d.id
+            ORDER BY d.name
+            """
+        )
+    return {
+        "domains": [
+            {"id": row["id"], "name": row["name"], "description": row["description"] or "", "termCount": row["termcount"] or 0}
+            for row in rows
+        ]
     }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            return {"message": "용어가 수정되었습니다.", "updated": True}
-        return {"message": "용어를 찾을 수 없습니다.", "updated": False}
-    finally:
-        await client.close()
 
 
-async def delete_term_by_id(glossary_id: str, term_id: str) -> dict:
-    """용어 삭제
-    
-    Returns:
-        삭제 결과
-    """
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term)
-            WHERE elementId(__cy_g__) = $glossary_id
-              AND elementId(__cy_t__) = $term_id
-            DETACH DELETE __cy_t__
-            RETURN count(*) as deleted
-        """,
-        "parameters": {"glossary_id": glossary_id, "term_id": term_id}
+async def fetch_all_owners() -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id::text AS id, name, email, role
+            FROM public.owners
+            ORDER BY name
+            """
+        )
+    return {
+        "owners": [
+            {"id": row["id"], "name": row["name"], "email": row["email"] or "", "role": row["role"] or "Owner"}
+            for row in rows
+        ]
     }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        return {"message": "용어가 삭제되었습니다.", "deleted": True}
-    finally:
-        await client.close()
 
 
-# =============================================================================
-# 도메인/소유자/태그 관리
-# =============================================================================
-
-async def fetch_all_domains() -> dict:
-    """도메인 목록 조회"""
-    query = """
-        MATCH (__cy_d__:Domain)
-        RETURN elementId(__cy_d__) as id, __cy_d__.name as name, __cy_d__.description as description
-        ORDER BY __cy_d__.name
-    """
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        domains = [{"id": r["id"], "name": r["name"], "description": r.get("description", "")} 
-                   for r in (result[0] if result else [])]
-        return {"domains": domains}
-    finally:
-        await client.close()
-
-
-async def fetch_all_owners() -> dict:
-    """소유자 목록 조회"""
-    query = """
-        MATCH (__cy_o__:Owner)
-        RETURN elementId(__cy_o__) as id, __cy_o__.name as name, __cy_o__.email as email, __cy_o__.role as role
-        ORDER BY __cy_o__.name
-    """
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        owners = [{"id": r["id"], "name": r["name"], "email": r.get("email", ""), "role": r.get("role", "Owner")} 
-                  for r in (result[0] if result else [])]
-        return {"owners": owners}
-    finally:
-        await client.close()
-
-
-async def fetch_all_tags() -> dict:
-    """태그 목록 조회"""
-    query = """
-        MATCH (__cy_tag__:Tag)
-        RETURN elementId(__cy_tag__) as id, __cy_tag__.name as name, __cy_tag__.color as color
-        ORDER BY __cy_tag__.name
-    """
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        tags = [{"id": r["id"], "name": r["name"], "color": r.get("color", "#3498db")} 
-                for r in (result[0] if result else [])]
-        return {"tags": tags}
-    finally:
-        await client.close()
-
-
-async def create_new_domain(name: str, description: str = "") -> dict:
-    """도메인 생성"""
-    query = {
-        "query": """
-            CREATE (__cy_d__:Domain {name: $name, description: $description})
-            RETURN elementId(__cy_d__) as id, __cy_d__.name as name
-        """,
-        "parameters": {"name": name, "description": description}
+async def fetch_all_tags() -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT t.id::text AS id, t.name, t.color, COUNT(tt.term_id)::int AS termCount
+            FROM public.tags t
+            LEFT JOIN public.term_tags tt ON tt.tag_id = t.id
+            GROUP BY t.id
+            ORDER BY t.name
+            """
+        )
+    return {
+        "tags": [
+            {"id": row["id"], "name": row["name"], "color": row["color"] or "#3498db", "termCount": row["termcount"] or 0}
+            for row in rows
+        ]
     }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            return {"id": result[0][0]["id"], "name": result[0][0]["name"], "message": "도메인이 생성되었습니다."}
+
+
+async def create_new_domain(name: str, description: str = "") -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO public.domains (name, description)
+                VALUES ($1::text, $2::text)
+                RETURNING id::text AS id, name
+                """,
+                name.strip(),
+                description or "",
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ResourceConflictError("동일한 이름의 도메인이 이미 존재합니다.") from exc
+    if row is None:
         raise RuntimeError("도메인 생성 실패")
-    finally:
-        await client.close()
+    return {"id": row["id"], "name": row["name"], "message": "도메인이 생성되었습니다."}
 
 
-async def create_new_owner(name: str, email: str, role: str) -> dict:
-    """소유자 생성"""
-    query = {
-        "query": """
-            CREATE (__cy_o__:Owner {name: $name, email: $email, role: $role})
-            RETURN elementId(__cy_o__) as id, __cy_o__.name as name
-        """,
-        "parameters": {"name": name, "email": email, "role": role}
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            return {"id": result[0][0]["id"], "name": result[0][0]["name"], "message": "소유자가 생성되었습니다."}
+async def create_new_owner(name: str, email: str, role: str) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO public.owners (name, email, role)
+                VALUES ($1::text, $2::text, $3::text)
+                RETURNING id::text AS id, name
+                """,
+                name.strip(),
+                email or "",
+                role or "Owner",
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ResourceConflictError("동일한 이름의 소유자가 이미 존재합니다.") from exc
+    if row is None:
         raise RuntimeError("소유자 생성 실패")
-    finally:
-        await client.close()
+    return {"id": row["id"], "name": row["name"], "message": "소유자가 생성되었습니다."}
 
 
-async def create_new_tag(name: str, color: str) -> dict:
-    """태그 생성"""
-    query = {
-        "query": """
-            CREATE (__cy_tag__:Tag {name: $name, color: $color})
-            RETURN elementId(__cy_tag__) as id, __cy_tag__.name as name, __cy_tag__.color as color
-        """,
-        "parameters": {"name": name, "color": color}
-    }
-    
-    client = Neo4jClient()
-    try:
-        result = await client.execute_queries([query])
-        if result and result[0]:
-            return {
-                "id": result[0][0]["id"],
-                "name": result[0][0]["name"],
-                "color": result[0][0].get("color", color),
-                "message": "태그가 생성되었습니다.",
-            }
+async def create_new_tag(name: str, color: str) -> dict[str, Any]:
+    async with DatabaseClient.connection() as conn:
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO public.tags (name, color)
+                VALUES ($1::text, $2::text)
+                RETURNING id::text AS id, name, color
+                """,
+                name.strip(),
+                color or "#3498db",
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ResourceConflictError("동일한 이름의 태그가 이미 존재합니다.") from exc
+    if row is None:
         raise RuntimeError("태그 생성 실패")
-    finally:
-        await client.close()
+    return {"id": row["id"], "name": row["name"], "color": row["color"] or "#3498db", "message": "태그가 생성되었습니다."}
 

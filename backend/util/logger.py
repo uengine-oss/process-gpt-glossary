@@ -87,7 +87,7 @@ def setup_logging(level: int = logging.INFO) -> None:
     root_logger.addHandler(handler)
     
     # 서드파티 로거 레벨 조정
-    for name in ["neo4j", "httpx", "httpcore", "urllib3"]:
+    for name in ["asyncpg", "httpx", "httpcore", "urllib3"]:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 

@@ -17,9 +17,10 @@ import pandas as pd
 from fastapi import HTTPException, UploadFile
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from client.db_client import DatabaseClient
 from client.llm_client import get_llm
-from client.neo4j_client import Neo4jClient
 from config.settings import settings
+from service.glossary_manage_service import insert_term_record
 try:
     from charset_normalizer import from_bytes as charset_normalizer_from_bytes
 except ImportError:  # pragma: no cover - requirements sync 전 임시 폴백
@@ -1248,86 +1249,53 @@ def _sanitize_import_term(term: dict[str, Any], batch_id: str) -> dict[str, Any]
 async def _fetch_existing_term_names(glossary_id: str, names: list[str]) -> set[str]:
     if not names:
         return set()
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term)
-            WHERE elementId(__cy_g__) = $glossary_id
-              AND __cy_t__.name IN $names
-            RETURN __cy_t__.name AS name
-        """,
-        "parameters": {"glossary_id": glossary_id, "names": names},
-    }
-    async with Neo4jClient() as client:
-        result = await client.execute_queries([query])
-    return {record["name"] for record in (result[0] if result else []) if record.get("name")}
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT name
+            FROM public.terms
+            WHERE glossary_id = $1::uuid
+              AND name = ANY($2::text[])
+            """,
+            glossary_id,
+            names,
+        )
+    return {row["name"] for row in rows if row.get("name")}
 
 
 async def _fetch_existing_domain_names(names: list[str]) -> set[str]:
     if not names:
         return set()
-    query = {
-        "query": """
-            MATCH (__cy_d__:Domain)
-            WHERE __cy_d__.name IN $names
-            RETURN __cy_d__.name AS name
-        """,
-        "parameters": {"names": names},
-    }
-    async with Neo4jClient() as client:
-        result = await client.execute_queries([query])
-    return {record["name"] for record in (result[0] if result else []) if record.get("name")}
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT name
+            FROM public.domains
+            WHERE name = ANY($1::text[])
+            """,
+            names,
+        )
+    return {row["name"] for row in rows if row.get("name")}
 
 
 async def _insert_term_chunk(glossary_id: str, batch_id: str, terms: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not terms:
         return []
-
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)
-            WHERE elementId(__cy_g__) = $glossary_id
-            UNWIND $terms AS term
-            CREATE (__cy_g__)-[:HAS_TERM]->(__cy_t__:Term {
-                name: term.name,
-                description: coalesce(term.description, ''),
-                status: coalesce(term.status, 'Draft'),
-                synonyms: coalesce(term.synonyms, []),
-                batch_id: $batch_id,
-                created_at: $timestamp,
-                updated_at: $timestamp
-            })
-            FOREACH (domain_name IN coalesce(term.domains, []) |
-                MERGE (__cy_d__:Domain {name: domain_name})
-                ON CREATE SET __cy_d__.description = ''
-                MERGE (__cy_t__)-[:BELONGS_TO_DOMAIN]->(__cy_d__)
-            )
-            FOREACH (owner_name IN coalesce(term.owners, []) |
-                MERGE (__cy_o__:Owner {name: owner_name})
-                ON CREATE SET __cy_o__.email = '', __cy_o__.role = 'Owner'
-                MERGE (__cy_t__)-[:OWNED_BY]->(__cy_o__)
-            )
-            FOREACH (reviewer_name IN coalesce(term.reviewers, []) |
-                MERGE (__cy_r__:Owner {name: reviewer_name})
-                ON CREATE SET __cy_r__.email = '', __cy_r__.role = 'Reviewer'
-                MERGE (__cy_t__)-[:REVIEWED_BY]->(__cy_r__)
-            )
-            FOREACH (tag_name IN coalesce(term.tags, []) |
-                MERGE (__cy_tag__:Tag {name: tag_name})
-                ON CREATE SET __cy_tag__.color = '#3498db'
-                MERGE (__cy_t__)-[:HAS_TAG]->(__cy_tag__)
-            )
-            RETURN term.name AS name, 'created' AS result
-        """,
-        "parameters": {
-            "glossary_id": glossary_id,
-            "terms": terms,
-            "batch_id": batch_id,
-            "timestamp": _utc_now_iso(),
-        },
-    }
-    async with Neo4jClient() as client:
-        result = await client.execute_queries([query])
-    return result[0] if result else []
+    created_rows: list[dict[str, Any]] = []
+    async with DatabaseClient.connection() as conn:
+        async with conn.transaction():
+            for term in terms:
+                result = await insert_term_record(
+                    conn,
+                    glossary_id,
+                    {
+                        **term,
+                        "batch_id": batch_id,
+                        "relatedTerms": term.get("relatedTerms", []),
+                    },
+                )
+                created_rows.append({"name": result["name"], "result": "created"})
+    return created_rows
 
 
 async def bulk_create_terms(
@@ -1411,17 +1379,19 @@ async def bulk_create_terms(
 
 
 async def rollback_batch(glossary_id: str, batch_id: str) -> dict[str, Any]:
-    query = {
-        "query": """
-            MATCH (__cy_g__:Glossary)-[:HAS_TERM]->(__cy_t__:Term {batch_id: $batch_id})
-            WHERE elementId(__cy_g__) = $glossary_id
-            WITH collect(__cy_t__) AS terms
-            FOREACH (term IN terms | DETACH DELETE term)
-            RETURN size(terms) AS deleted
-        """,
-        "parameters": {"glossary_id": glossary_id, "batch_id": batch_id},
-    }
-    async with Neo4jClient() as client:
-        result = await client.execute_queries([query])
-    deleted = result[0][0]["deleted"] if result and result[0] else 0
-    return {"deleted": deleted, "batch_id": batch_id}
+    async with DatabaseClient.connection() as conn:
+        row = await conn.fetchrow(
+            """
+            WITH deleted_rows AS (
+                DELETE FROM public.terms
+                WHERE glossary_id = $1::uuid
+                  AND batch_id = $2::uuid
+                RETURNING id
+            )
+            SELECT COUNT(*)::int AS deleted
+            FROM deleted_rows
+            """,
+            glossary_id,
+            batch_id,
+        )
+    return {"deleted": row["deleted"] if row else 0, "batch_id": batch_id}
