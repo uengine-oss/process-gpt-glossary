@@ -10,12 +10,6 @@ Neo4j 기반 용어집 기능을 분리해, 로컬 self-hosted Supabase/Postgres
 - 벌크 업로드 / 추출 / 가져오기 / 롤백
 - 백엔드 business calendar API 유지
 
-## 제외 범위
-
-- 프론트 `BusinessDayCalendar` 화면
-- 별도 인증/세션 시스템
-- 프론트의 Supabase 직접 접근
-
 프론트는 `backend` REST만 호출하고, 실제 저장은 Supabase Postgres가 담당합니다.
 
 ## 프로젝트 구조
@@ -27,10 +21,7 @@ Neo4j 기반 용어집 기능을 분리해, 로컬 self-hosted Supabase/Postgres
 |   |-- init/                       # DB 초기화 SQL
 |   `-- nginx/                      # local gateway 설정
 |-- backend/                        # FastAPI backend
-|   `-- p_temp_scripts/             # 단발성 검증 스크립트
-|-- frontend/                       # Vue 3 glossary standalone UI
-|-- p_refs/                         # 원본 참조 코드
-`-- p_local/supabse_migration_report.md
+`-- frontend/                       # Vue 3 glossary standalone UI
 ```
 
 ## 기본 포트
