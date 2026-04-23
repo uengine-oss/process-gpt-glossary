@@ -1,6 +1,7 @@
 """용어집 관리 서비스."""
 
 import logging
+import re
 from typing import Any, Optional
 
 import asyncpg
@@ -70,9 +71,10 @@ def _to_glossary_payload(row: asyncpg.Record) -> dict[str, Any]:
     }
 
 
-async def _glossary_exists(conn: asyncpg.Connection, glossary_id: str) -> bool:
+async def _glossary_exists(conn: asyncpg.Connection, tenant_id: str, glossary_id: str) -> bool:
     exists = await conn.fetchval(
-        "SELECT 1 FROM public.glossaries WHERE id = $1::uuid",
+        "SELECT 1 FROM public.glossaries WHERE tenant_id = $1::text AND id = $2::uuid",
+        tenant_id,
         glossary_id,
     )
     return bool(exists)
@@ -80,6 +82,7 @@ async def _glossary_exists(conn: asyncpg.Connection, glossary_id: str) -> bool:
 
 async def _ensure_metadata_rows(
     conn: asyncpg.Connection,
+    tenant_id: str,
     table_name: str,
     names: list[str],
     *,
@@ -93,11 +96,12 @@ async def _ensure_metadata_rows(
     if table_name == "domains":
         await conn.execute(
             """
-            INSERT INTO public.domains (name, description)
-            SELECT item_name, $2::text
-            FROM unnest($1::text[]) AS item_name
-            ON CONFLICT (name) DO NOTHING
+            INSERT INTO public.domains (tenant_id, name, description)
+            SELECT $1::text, item_name, $3::text
+            FROM unnest($2::text[]) AS item_name
+            ON CONFLICT (tenant_id, name) DO NOTHING
             """,
+            tenant_id,
             names,
             description,
         )
@@ -105,20 +109,23 @@ async def _ensure_metadata_rows(
             """
             SELECT id::text AS id, name, description
             FROM public.domains
-            WHERE name = ANY($1::text[])
+            WHERE tenant_id = $1::text
+              AND name = ANY($2::text[])
             ORDER BY name
             """,
+            tenant_id,
             names,
         )
 
     if table_name == "owners":
         await conn.execute(
             """
-            INSERT INTO public.owners (name, email, role)
-            SELECT item_name, '', $2::text
-            FROM unnest($1::text[]) AS item_name
-            ON CONFLICT (name) DO NOTHING
+            INSERT INTO public.owners (tenant_id, name, email, role)
+            SELECT $1::text, item_name, '', $3::text
+            FROM unnest($2::text[]) AS item_name
+            ON CONFLICT (tenant_id, name) DO NOTHING
             """,
+            tenant_id,
             names,
             role,
         )
@@ -126,20 +133,23 @@ async def _ensure_metadata_rows(
             """
             SELECT id::text AS id, name, email, role
             FROM public.owners
-            WHERE name = ANY($1::text[])
+            WHERE tenant_id = $1::text
+              AND name = ANY($2::text[])
             ORDER BY name
             """,
+            tenant_id,
             names,
         )
 
     if table_name == "tags":
         await conn.execute(
             """
-            INSERT INTO public.tags (name, color)
-            SELECT item_name, $2::text
-            FROM unnest($1::text[]) AS item_name
-            ON CONFLICT (name) DO NOTHING
+            INSERT INTO public.tags (tenant_id, name, color)
+            SELECT $1::text, item_name, $3::text
+            FROM unnest($2::text[]) AS item_name
+            ON CONFLICT (tenant_id, name) DO NOTHING
             """,
+            tenant_id,
             names,
             color,
         )
@@ -147,9 +157,11 @@ async def _ensure_metadata_rows(
             """
             SELECT id::text AS id, name, color
             FROM public.tags
-            WHERE name = ANY($1::text[])
+            WHERE tenant_id = $1::text
+              AND name = ANY($2::text[])
             ORDER BY name
             """,
+            tenant_id,
             names,
         )
 
@@ -174,6 +186,7 @@ async def _replace_links(
 
 async def sync_term_relationships(
     conn: asyncpg.Connection,
+    tenant_id: str,
     glossary_id: str,
     term_id: str,
     *,
@@ -184,19 +197,19 @@ async def sync_term_relationships(
     related_terms: Optional[list[str]] = None,
 ) -> None:
     if domains is not None:
-        domain_rows = await _ensure_metadata_rows(conn, "domains", _normalize_unique_names(domains))
+        domain_rows = await _ensure_metadata_rows(conn, tenant_id, "domains", _normalize_unique_names(domains))
         await _replace_links(conn, "term_domains", term_id, "domain_id", [row["id"] for row in domain_rows])
 
     if owners is not None:
-        owner_rows = await _ensure_metadata_rows(conn, "owners", _normalize_unique_names(owners), role="Owner")
+        owner_rows = await _ensure_metadata_rows(conn, tenant_id, "owners", _normalize_unique_names(owners), role="Owner")
         await _replace_links(conn, "term_owners", term_id, "owner_id", [row["id"] for row in owner_rows])
 
     if reviewers is not None:
-        reviewer_rows = await _ensure_metadata_rows(conn, "owners", _normalize_unique_names(reviewers), role="Reviewer")
+        reviewer_rows = await _ensure_metadata_rows(conn, tenant_id, "owners", _normalize_unique_names(reviewers), role="Reviewer")
         await _replace_links(conn, "term_reviewers", term_id, "owner_id", [row["id"] for row in reviewer_rows])
 
     if tags is not None:
-        tag_rows = await _ensure_metadata_rows(conn, "tags", _normalize_unique_names(tags))
+        tag_rows = await _ensure_metadata_rows(conn, tenant_id, "tags", _normalize_unique_names(tags))
         await _replace_links(conn, "term_tags", term_id, "tag_id", [row["id"] for row in tag_rows])
 
     if related_terms is not None:
@@ -216,9 +229,16 @@ async def sync_term_relationships(
                 FROM public.terms
                 WHERE glossary_id = $1::uuid
                   AND id::text = ANY($2::text[])
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.glossaries g
+                    WHERE g.id = terms.glossary_id
+                      AND g.tenant_id = $3::text
+                  )
                 """,
                 glossary_id,
                 requested_ids,
+                tenant_id,
             )
             pairs: list[tuple[str, str]] = []
             for row in rows:
@@ -235,8 +255,8 @@ async def sync_term_relationships(
                 )
 
 
-async def insert_term_record(conn: asyncpg.Connection, glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
-    if not await _glossary_exists(conn, glossary_id):
+async def insert_term_record(conn: asyncpg.Connection, tenant_id: str, glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+    if not await _glossary_exists(conn, tenant_id, glossary_id):
         raise ResourceNotFoundError("용어집을 찾을 수 없습니다.")
 
     name = (term_data.get("name") or "").strip()
@@ -276,6 +296,7 @@ async def insert_term_record(conn: asyncpg.Connection, glossary_id: str, term_da
 
     await sync_term_relationships(
         conn,
+        tenant_id,
         glossary_id,
         row["id"],
         domains=term_data.get("domains", []),
@@ -289,6 +310,7 @@ async def insert_term_record(conn: asyncpg.Connection, glossary_id: str, term_da
 
 async def _fetch_term_related_payloads(
     conn: asyncpg.Connection,
+    tenant_id: str,
     term_ids: list[str],
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     payloads = {
@@ -310,9 +332,11 @@ async def _fetch_term_related_payloads(
         FROM public.term_domains td
         JOIN public.domains d ON d.id = td.domain_id
         WHERE td.term_id::text = ANY($1::text[])
+          AND d.tenant_id = $2::text
         ORDER BY d.name
         """,
         term_ids,
+        tenant_id,
     )
     for row in domain_rows:
         payloads[row["term_id"]]["domains"].append({"id": row["id"], "name": row["name"]})
@@ -323,9 +347,11 @@ async def _fetch_term_related_payloads(
         FROM public.term_owners tr
         JOIN public.owners o ON o.id = tr.owner_id
         WHERE tr.term_id::text = ANY($1::text[])
+          AND o.tenant_id = $2::text
         ORDER BY o.name
         """,
         term_ids,
+        tenant_id,
     )
     for row in owner_rows:
         payloads[row["term_id"]]["owners"].append({"id": row["id"], "name": row["name"], "email": row["email"] or ""})
@@ -336,9 +362,11 @@ async def _fetch_term_related_payloads(
         FROM public.term_reviewers tr
         JOIN public.owners o ON o.id = tr.owner_id
         WHERE tr.term_id::text = ANY($1::text[])
+          AND o.tenant_id = $2::text
         ORDER BY o.name
         """,
         term_ids,
+        tenant_id,
     )
     for row in reviewer_rows:
         payloads[row["term_id"]]["reviewers"].append({"id": row["id"], "name": row["name"], "email": row["email"] or ""})
@@ -349,9 +377,11 @@ async def _fetch_term_related_payloads(
         FROM public.term_tags tt
         JOIN public.tags t ON t.id = tt.tag_id
         WHERE tt.term_id::text = ANY($1::text[])
+          AND t.tenant_id = $2::text
         ORDER BY t.name
         """,
         term_ids,
+        tenant_id,
     )
     for row in tag_rows:
         payloads[row["term_id"]]["tags"].append({"id": row["id"], "name": row["name"], "color": row["color"] or "#3498db"})
@@ -365,12 +395,17 @@ async def _fetch_term_related_payloads(
             right_term.name AS right_name
         FROM public.term_related_terms tr
         JOIN public.terms left_term ON left_term.id = tr.term_id
+        JOIN public.glossaries left_glossary ON left_glossary.id = left_term.glossary_id
         JOIN public.terms right_term ON right_term.id = tr.related_term_id
-        WHERE tr.term_id::text = ANY($1::text[])
-           OR tr.related_term_id::text = ANY($1::text[])
+        JOIN public.glossaries right_glossary ON right_glossary.id = right_term.glossary_id
+        WHERE (tr.term_id::text = ANY($1::text[])
+           OR tr.related_term_id::text = ANY($1::text[]))
+          AND left_glossary.tenant_id = $2::text
+          AND right_glossary.tenant_id = $2::text
         ORDER BY left_term.name, right_term.name
         """,
         term_ids,
+        tenant_id,
     )
     for row in related_rows:
         left_id = row["left_id"]
@@ -385,10 +420,11 @@ async def _fetch_term_related_payloads(
 
 async def _term_payloads_from_rows(
     conn: asyncpg.Connection,
+    tenant_id: str,
     rows: list[asyncpg.Record],
 ) -> list[dict[str, Any]]:
     term_ids = [row["id"] for row in rows]
-    related_payloads = await _fetch_term_related_payloads(conn, term_ids)
+    related_payloads = await _fetch_term_related_payloads(conn, tenant_id, term_ids)
     payloads: list[dict[str, Any]] = []
     for row in rows:
         related = related_payloads.get(row["id"], {})
@@ -413,7 +449,7 @@ async def _term_payloads_from_rows(
     return payloads
 
 
-async def fetch_all_glossaries() -> dict[str, Any]:
+async def fetch_all_glossaries(tenant_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         rows = await conn.fetch(
             """
@@ -427,22 +463,25 @@ async def fetch_all_glossaries() -> dict[str, Any]:
                 COUNT(t.id)::int AS termCount
             FROM public.glossaries g
             LEFT JOIN public.terms t ON t.glossary_id = g.id
+            WHERE g.tenant_id = $1::text
             GROUP BY g.id
             ORDER BY g.name
-            """
+            """,
+            tenant_id,
         )
     return {"glossaries": [_to_glossary_payload(row) for row in rows]}
 
 
-async def create_new_glossary(name: str, description: str, type_: str) -> dict[str, Any]:
+async def create_new_glossary(tenant_id: str, name: str, description: str, type_: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         try:
             row = await conn.fetchrow(
                 """
-                INSERT INTO public.glossaries (name, description, type)
-                VALUES ($1::text, $2::text, $3::text)
+                INSERT INTO public.glossaries (tenant_id, name, description, type)
+                VALUES ($1::text, $2::text, $3::text, $4::text)
                 RETURNING id::text AS id, name
                 """,
+                tenant_id,
                 name.strip(),
                 description or "",
                 type_ or "Business",
@@ -454,7 +493,7 @@ async def create_new_glossary(name: str, description: str, type_: str) -> dict[s
     return {"id": row["id"], "name": row["name"], "message": "용어집이 생성되었습니다."}
 
 
-async def fetch_glossary_by_id(glossary_id: str) -> Optional[dict[str, Any]]:
+async def fetch_glossary_by_id(tenant_id: str, glossary_id: str) -> Optional[dict[str, Any]]:
     async with DatabaseClient.connection() as conn:
         row = await conn.fetchrow(
             """
@@ -468,22 +507,25 @@ async def fetch_glossary_by_id(glossary_id: str) -> Optional[dict[str, Any]]:
                 COUNT(t.id)::int AS termCount
             FROM public.glossaries g
             LEFT JOIN public.terms t ON t.glossary_id = g.id
-            WHERE g.id = $1::uuid
+            WHERE g.tenant_id = $1::text
+              AND g.id = $2::uuid
             GROUP BY g.id
             """,
+            tenant_id,
             glossary_id,
         )
     return _to_glossary_payload(row) if row else None
 
 
 async def update_glossary_info(
+    tenant_id: str,
     glossary_id: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
     type_: Optional[str] = None,
 ) -> dict[str, Any]:
     set_clauses = ["updated_at = timezone('utc', now())"]
-    params: list[Any] = [glossary_id]
+    params: list[Any] = [tenant_id, glossary_id]
 
     if name is not None:
         params.append(name.strip())
@@ -501,7 +543,8 @@ async def update_glossary_info(
                 f"""
                 UPDATE public.glossaries
                 SET {", ".join(set_clauses)}
-                WHERE id = $1::uuid
+                WHERE tenant_id = $1::text
+                  AND id = $2::uuid
                 RETURNING id::text AS id
                 """,
                 *params,
@@ -514,27 +557,30 @@ async def update_glossary_info(
     return {"message": "용어집이 수정되었습니다.", "updated": True}
 
 
-async def delete_glossary_by_id(glossary_id: str) -> dict[str, Any]:
+async def delete_glossary_by_id(tenant_id: str, glossary_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         row = await conn.fetchrow(
             """
             DELETE FROM public.glossaries
-            WHERE id = $1::uuid
+            WHERE tenant_id = $1::text
+              AND id = $2::uuid
             RETURNING id::text AS id
             """,
+            tenant_id,
             glossary_id,
         )
     return {"message": "용어집이 삭제되었습니다.", "deleted": row is not None}
 
 
 async def fetch_glossary_terms(
+    tenant_id: str,
     glossary_id: str,
     search: Optional[str] = None,
     limit: int = 100,
     status: Optional[str] = None,
 ) -> dict[str, Any]:
-    where_clauses = ["t.glossary_id = $1::uuid"]
-    params: list[Any] = [glossary_id]
+    where_clauses = ["t.glossary_id = $1::uuid", "g.tenant_id = $2::text"]
+    params: list[Any] = [glossary_id, tenant_id]
 
     if search:
         params.append(f"%{search.strip().lower()}%")
@@ -566,17 +612,164 @@ async def fetch_glossary_terms(
             """,
             *params,
         )
-        payloads = await _term_payloads_from_rows(conn, rows)
+        payloads = await _term_payloads_from_rows(conn, tenant_id, rows)
     return {"terms": payloads}
 
 
-async def create_new_term(glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+async def search_terms_across_glossaries(tenant_id: str, query: str, limit: int = 20) -> dict[str, Any]:
+    normalized_query = (query or "").strip()
+    if not normalized_query:
+        return {"terms": []}
+
+    safe_limit = max(1, min(limit, 100))
+    like_query = f"%{normalized_query.lower()}%"
+    normalized_compact_query = re.sub(r"\s+", "", normalized_query).lower()
+    query_tokens = [token for token in re.split(r"[^0-9a-zA-Z가-힣]+", normalized_query.lower()) if len(token) >= 2]
+
+    async with DatabaseClient.connection() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT
+                t.id::text AS id,
+                t.name,
+                t.description,
+                t.status,
+                t.synonyms,
+                t.created_at AS createdAt,
+                t.updated_at AS updatedAt,
+                g.id::text AS glossaryId,
+                g.name AS glossaryName
+            FROM public.terms t
+            JOIN public.glossaries g ON g.id = t.glossary_id
+            WHERE g.tenant_id = $1::text
+              AND (
+                LOWER(t.name) LIKE $2::text
+                OR LOWER(t.description) LIKE $2::text
+                OR EXISTS (
+                    SELECT 1
+                    FROM unnest(t.synonyms) AS s
+                    WHERE LOWER(s) LIKE $2::text
+                )
+                OR (
+                    $3::text <> ''
+                    AND (
+                        regexp_replace(LOWER(t.name), '[[:space:]]+', '', 'g') LIKE ('%' || $3::text || '%')
+                        OR $3::text LIKE ('%' || regexp_replace(LOWER(t.name), '[[:space:]]+', '', 'g') || '%')
+                        OR regexp_replace(LOWER(t.description), '[[:space:]]+', '', 'g') LIKE ('%' || $3::text || '%')
+                        OR EXISTS (
+                            SELECT 1
+                            FROM unnest(t.synonyms) AS s
+                            WHERE regexp_replace(LOWER(s), '[[:space:]]+', '', 'g') LIKE ('%' || $3::text || '%')
+                        )
+                    )
+                )
+                OR (
+                    COALESCE(array_length($4::text[], 1), 0) > 0
+                    AND EXISTS (
+                        SELECT 1
+                        FROM unnest($4::text[]) AS token
+                        WHERE LOWER(t.name) LIKE ('%' || token || '%')
+                           OR LOWER(t.description) LIKE ('%' || token || '%')
+                           OR EXISTS (
+                               SELECT 1
+                               FROM unnest(t.synonyms) AS s2
+                               WHERE LOWER(s2) LIKE ('%' || token || '%')
+                           )
+                    )
+                )
+              )
+            ORDER BY
+                CASE
+                    WHEN LOWER(t.name) = LOWER($5::text) THEN 1
+                    WHEN LOWER(t.name) LIKE LOWER($6::text) THEN 2
+                    WHEN $3::text <> '' AND regexp_replace(LOWER(t.name), '[[:space:]]+', '', 'g') = $3::text THEN 3
+                    ELSE 4
+                END,
+                t.updated_at DESC
+            LIMIT $7::int
+            """,
+            tenant_id,
+            like_query,
+            normalized_compact_query,
+            query_tokens,
+            normalized_query,
+            f"{normalized_query}%",
+            safe_limit,
+        )
+        payloads = await _term_payloads_from_rows(conn, tenant_id, rows)
+
+        if not payloads and normalized_query:
+            fallback_rows = await conn.fetch(
+                """
+                SELECT
+                    t.id::text AS id,
+                    t.name,
+                    t.description,
+                    t.status,
+                    t.synonyms,
+                    t.created_at AS createdAt,
+                    t.updated_at AS updatedAt,
+                    g.id::text AS glossaryId,
+                    g.name AS glossaryName
+                FROM public.terms t
+                JOIN public.glossaries g ON g.id = t.glossary_id
+                WHERE g.tenant_id = $1::text
+                ORDER BY t.updated_at DESC
+                LIMIT 200
+                """,
+                tenant_id,
+            )
+
+            def _compact(text: str) -> str:
+                return re.sub(r"[^0-9a-zA-Z가-힣]+", "", (text or "").lower())
+
+            compact_query = _compact(normalized_query)
+            query_variants = {compact_query}
+            one_char_particles = {"은", "는", "이", "가", "을", "를", "에", "의", "와", "과", "도", "야"}
+            if compact_query and compact_query[-1:] in one_char_particles:
+                query_variants.add(compact_query[:-1])
+            for suffix in ("뭐야", "무엇", "뭔가", "인가", "인가요", "이야", "예요"):
+                if compact_query.endswith(suffix) and len(compact_query) > len(suffix):
+                    query_variants.add(compact_query[: -len(suffix)])
+
+            filtered_rows: list[asyncpg.Record] = []
+            for row in fallback_rows:
+                name_compact = _compact(str(row["name"] or ""))
+                desc_compact = _compact(str(row["description"] or ""))
+                synonyms = row["synonyms"] or []
+                synonym_compacts = [_compact(str(item)) for item in synonyms if str(item).strip()]
+
+                matched = False
+                for variant in query_variants:
+                    if not variant:
+                        continue
+                    if name_compact and (variant in name_compact or name_compact in variant):
+                        matched = True
+                        break
+                    if desc_compact and variant in desc_compact:
+                        matched = True
+                        break
+                    if any(variant in syn for syn in synonym_compacts if syn):
+                        matched = True
+                        break
+
+                if matched:
+                    filtered_rows.append(row)
+                if len(filtered_rows) >= safe_limit:
+                    break
+
+            if filtered_rows:
+                payloads = await _term_payloads_from_rows(conn, tenant_id, filtered_rows)
+    return {"terms": payloads}
+
+
+async def create_new_term(tenant_id: str, glossary_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         async with conn.transaction():
-            return await insert_term_record(conn, glossary_id, term_data)
+            return await insert_term_record(conn, tenant_id, glossary_id, term_data)
 
 
-async def fetch_term_by_id(glossary_id: str, term_id: str) -> Optional[dict[str, Any]]:
+async def fetch_term_by_id(tenant_id: str, glossary_id: str, term_id: str) -> Optional[dict[str, Any]]:
     async with DatabaseClient.connection() as conn:
         row = await conn.fetchrow(
             """
@@ -594,19 +787,21 @@ async def fetch_term_by_id(glossary_id: str, term_id: str) -> Optional[dict[str,
             JOIN public.glossaries g ON g.id = t.glossary_id
             WHERE t.glossary_id = $1::uuid
               AND t.id = $2::uuid
+              AND g.tenant_id = $3::text
             """,
             glossary_id,
             term_id,
+            tenant_id,
         )
         if row is None:
             return None
-        payloads = await _term_payloads_from_rows(conn, [row])
+        payloads = await _term_payloads_from_rows(conn, tenant_id, [row])
     return payloads[0] if payloads else None
 
 
-async def update_term_info(glossary_id: str, term_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
+async def update_term_info(tenant_id: str, glossary_id: str, term_id: str, term_data: dict[str, Any]) -> dict[str, Any]:
     set_clauses = ["updated_at = timezone('utc', now())"]
-    params: list[Any] = [glossary_id, term_id]
+    params: list[Any] = [glossary_id, term_id, tenant_id]
 
     if term_data.get("name") is not None:
         params.append((term_data.get("name") or "").strip())
@@ -630,6 +825,12 @@ async def update_term_info(glossary_id: str, term_id: str, term_data: dict[str, 
                     SET {", ".join(set_clauses)}
                     WHERE glossary_id = $1::uuid
                       AND id = $2::uuid
+                      AND EXISTS (
+                        SELECT 1
+                        FROM public.glossaries g
+                        WHERE g.id = terms.glossary_id
+                          AND g.tenant_id = $3::text
+                      )
                     RETURNING id::text AS id
                     """,
                     *params,
@@ -642,6 +843,7 @@ async def update_term_info(glossary_id: str, term_id: str, term_data: dict[str, 
 
             await sync_term_relationships(
                 conn,
+                tenant_id,
                 glossary_id,
                 term_id,
                 domains=term_data.get("domains"),
@@ -653,31 +855,40 @@ async def update_term_info(glossary_id: str, term_id: str, term_data: dict[str, 
     return {"message": "용어가 수정되었습니다.", "updated": True}
 
 
-async def delete_term_by_id(glossary_id: str, term_id: str) -> dict[str, Any]:
+async def delete_term_by_id(tenant_id: str, glossary_id: str, term_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         row = await conn.fetchrow(
             """
             DELETE FROM public.terms
             WHERE glossary_id = $1::uuid
               AND id = $2::uuid
+              AND EXISTS (
+                SELECT 1
+                FROM public.glossaries g
+                WHERE g.id = terms.glossary_id
+                  AND g.tenant_id = $3::text
+              )
             RETURNING id::text AS id
             """,
             glossary_id,
             term_id,
+            tenant_id,
         )
     return {"message": "용어가 삭제되었습니다.", "deleted": row is not None}
 
 
-async def fetch_all_domains() -> dict[str, Any]:
+async def fetch_all_domains(tenant_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         rows = await conn.fetch(
             """
             SELECT d.id::text AS id, d.name, d.description, COUNT(td.term_id)::int AS termCount
             FROM public.domains d
             LEFT JOIN public.term_domains td ON td.domain_id = d.id
+            WHERE d.tenant_id = $1::text
             GROUP BY d.id
             ORDER BY d.name
-            """
+            """,
+            tenant_id,
         )
     return {
         "domains": [
@@ -687,14 +898,16 @@ async def fetch_all_domains() -> dict[str, Any]:
     }
 
 
-async def fetch_all_owners() -> dict[str, Any]:
+async def fetch_all_owners(tenant_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         rows = await conn.fetch(
             """
             SELECT id::text AS id, name, email, role
             FROM public.owners
+            WHERE tenant_id = $1::text
             ORDER BY name
-            """
+            """,
+            tenant_id,
         )
     return {
         "owners": [
@@ -704,16 +917,18 @@ async def fetch_all_owners() -> dict[str, Any]:
     }
 
 
-async def fetch_all_tags() -> dict[str, Any]:
+async def fetch_all_tags(tenant_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         rows = await conn.fetch(
             """
             SELECT t.id::text AS id, t.name, t.color, COUNT(tt.term_id)::int AS termCount
             FROM public.tags t
             LEFT JOIN public.term_tags tt ON tt.tag_id = t.id
+            WHERE t.tenant_id = $1::text
             GROUP BY t.id
             ORDER BY t.name
-            """
+            """,
+            tenant_id,
         )
     return {
         "tags": [
@@ -723,15 +938,16 @@ async def fetch_all_tags() -> dict[str, Any]:
     }
 
 
-async def create_new_domain(name: str, description: str = "") -> dict[str, Any]:
+async def create_new_domain(tenant_id: str, name: str, description: str = "") -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         try:
             row = await conn.fetchrow(
                 """
-                INSERT INTO public.domains (name, description)
-                VALUES ($1::text, $2::text)
+                INSERT INTO public.domains (tenant_id, name, description)
+                VALUES ($1::text, $2::text, $3::text)
                 RETURNING id::text AS id, name
                 """,
+                tenant_id,
                 name.strip(),
                 description or "",
             )
@@ -742,15 +958,16 @@ async def create_new_domain(name: str, description: str = "") -> dict[str, Any]:
     return {"id": row["id"], "name": row["name"], "message": "도메인이 생성되었습니다."}
 
 
-async def create_new_owner(name: str, email: str, role: str) -> dict[str, Any]:
+async def create_new_owner(tenant_id: str, name: str, email: str, role: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         try:
             row = await conn.fetchrow(
                 """
-                INSERT INTO public.owners (name, email, role)
-                VALUES ($1::text, $2::text, $3::text)
+                INSERT INTO public.owners (tenant_id, name, email, role)
+                VALUES ($1::text, $2::text, $3::text, $4::text)
                 RETURNING id::text AS id, name
                 """,
+                tenant_id,
                 name.strip(),
                 email or "",
                 role or "Owner",
@@ -762,15 +979,16 @@ async def create_new_owner(name: str, email: str, role: str) -> dict[str, Any]:
     return {"id": row["id"], "name": row["name"], "message": "소유자가 생성되었습니다."}
 
 
-async def create_new_tag(name: str, color: str) -> dict[str, Any]:
+async def create_new_tag(tenant_id: str, name: str, color: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         try:
             row = await conn.fetchrow(
                 """
-                INSERT INTO public.tags (name, color)
-                VALUES ($1::text, $2::text)
+                INSERT INTO public.tags (tenant_id, name, color)
+                VALUES ($1::text, $2::text, $3::text)
                 RETURNING id::text AS id, name, color
                 """,
+                tenant_id,
                 name.strip(),
                 color or "#3498db",
             )

@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from config.settings import settings
 from service import glossary_bulk_service, glossary_manage_service
 from util.errors import ResourceConflictError, ResourceNotFoundError
+from util.tenant import resolve_tenant_id
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/glossary")
@@ -152,22 +153,25 @@ def _parse_stream_payload(payload: str) -> dict[str, Any]:
 # =============================================================================
 
 @router.get("/")
-async def list_glossaries():
+async def list_glossaries(request: Request):
     """모든 용어집 목록 조회"""
     logger.info("[API] 용어집 목록 조회")
     try:
-        return await glossary_manage_service.fetch_all_glossaries()
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.fetch_all_glossaries(tenant_id=tenant_id)
     except Exception as e:
         logger.error("[API] 용어집 목록 조회 실패 | error=%s", e)
         raise HTTPException(500, f"용어집 목록 조회 실패: {e}")
 
 
 @router.post("/")
-async def create_glossary(body: GlossaryCreate):
+async def create_glossary(body: GlossaryCreate, request: Request):
     """새 용어집 생성"""
     logger.info("[API] 용어집 생성 | name=%s", body.name)
     try:
+        tenant_id = resolve_tenant_id(request)
         return await glossary_manage_service.create_new_glossary(
+            tenant_id=tenant_id,
             name=body.name,
             description=body.description,
             type_=body.type,
@@ -180,38 +184,42 @@ async def create_glossary(body: GlossaryCreate):
 
 
 @router.get("/meta/domains")
-async def list_domains():
+async def list_domains(request: Request):
     """모든 도메인 목록 조회"""
     try:
-        return await glossary_manage_service.fetch_all_domains()
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.fetch_all_domains(tenant_id=tenant_id)
     except Exception as e:
         raise HTTPException(500, f"도메인 목록 조회 실패: {e}")
 
 
 @router.get("/meta/owners")
-async def list_owners():
+async def list_owners(request: Request):
     """모든 소유자/검토자 목록 조회"""
     try:
-        return await glossary_manage_service.fetch_all_owners()
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.fetch_all_owners(tenant_id=tenant_id)
     except Exception as e:
         raise HTTPException(500, f"소유자 목록 조회 실패: {e}")
 
 
 @router.get("/meta/tags")
-async def list_tags():
+async def list_tags(request: Request):
     """모든 태그 목록 조회"""
     try:
-        return await glossary_manage_service.fetch_all_tags()
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.fetch_all_tags(tenant_id=tenant_id)
     except Exception as e:
         raise HTTPException(500, f"태그 목록 조회 실패: {e}")
 
 
 @router.post("/meta/domains")
-async def create_domain(body: DomainCreate):
+async def create_domain(body: DomainCreate, request: Request):
     """새 도메인 생성"""
     try:
+        tenant_id = resolve_tenant_id(request)
         name = _require_non_empty_name(body.name, "도메인")
-        return await glossary_manage_service.create_new_domain(name, body.description)
+        return await glossary_manage_service.create_new_domain(tenant_id, name, body.description)
     except HTTPException:
         raise
     except ResourceConflictError as exc:
@@ -221,11 +229,12 @@ async def create_domain(body: DomainCreate):
 
 
 @router.post("/meta/owners")
-async def create_owner(body: OwnerCreate):
+async def create_owner(body: OwnerCreate, request: Request):
     """새 소유자 생성"""
     try:
+        tenant_id = resolve_tenant_id(request)
         name = _require_non_empty_name(body.name, "소유자")
-        return await glossary_manage_service.create_new_owner(name, body.email, body.role)
+        return await glossary_manage_service.create_new_owner(tenant_id, name, body.email, body.role)
     except HTTPException:
         raise
     except ResourceConflictError as exc:
@@ -235,11 +244,12 @@ async def create_owner(body: OwnerCreate):
 
 
 @router.post("/meta/tags")
-async def create_tag(body: TagCreate):
+async def create_tag(body: TagCreate, request: Request):
     """새 태그 생성"""
     try:
+        tenant_id = resolve_tenant_id(request)
         name = _require_non_empty_name(body.name, "태그")
-        return await glossary_manage_service.create_new_tag(name, body.color)
+        return await glossary_manage_service.create_new_tag(tenant_id, name, body.color)
     except HTTPException:
         raise
     except ResourceConflictError as exc:
@@ -250,11 +260,12 @@ async def create_tag(body: TagCreate):
 
 
 @router.get("/{glossary_id}")
-async def get_glossary(glossary_id: str):
+async def get_glossary(glossary_id: str, request: Request):
     """특정 용어집 상세 조회"""
     logger.info("[API] 용어집 상세 조회 | id=%s", glossary_id)
     try:
-        result = await glossary_manage_service.fetch_glossary_by_id(glossary_id)
+        tenant_id = resolve_tenant_id(request)
+        result = await glossary_manage_service.fetch_glossary_by_id(tenant_id, glossary_id)
         if result is None:
             raise HTTPException(404, "용어집을 찾을 수 없습니다.")
         return result
@@ -266,11 +277,13 @@ async def get_glossary(glossary_id: str):
 
 
 @router.put("/{glossary_id}")
-async def update_glossary(glossary_id: str, body: GlossaryUpdate):
+async def update_glossary(glossary_id: str, body: GlossaryUpdate, request: Request):
     """용어집 정보 수정"""
     logger.info("[API] 용어집 수정 | id=%s", glossary_id)
     try:
+        tenant_id = resolve_tenant_id(request)
         result = await glossary_manage_service.update_glossary_info(
+            tenant_id=tenant_id,
             glossary_id=glossary_id,
             name=body.name,
             description=body.description,
@@ -289,11 +302,12 @@ async def update_glossary(glossary_id: str, body: GlossaryUpdate):
 
 
 @router.delete("/{glossary_id}")
-async def delete_glossary(glossary_id: str):
+async def delete_glossary(glossary_id: str, request: Request):
     """용어집 삭제 (포함된 용어도 함께 삭제)"""
     logger.info("[API] 용어집 삭제 | id=%s", glossary_id)
     try:
-        return await glossary_manage_service.delete_glossary_by_id(glossary_id)
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.delete_glossary_by_id(tenant_id, glossary_id)
     except Exception as e:
         logger.error("[API] 용어집 삭제 실패 | error=%s", e)
         raise HTTPException(500, f"용어집 삭제 실패: {e}")
@@ -306,13 +320,16 @@ async def delete_glossary(glossary_id: str):
 @router.get("/{glossary_id}/terms")
 async def list_terms(
     glossary_id: str,
+    request: Request,
     status: Optional[str] = None,
     search: Optional[str] = None,
 ):
     """용어집의 용어 목록 조회"""
     logger.info("[API] 용어 목록 조회 | glossary=%s", glossary_id)
     try:
+        tenant_id = resolve_tenant_id(request)
         return await glossary_manage_service.fetch_glossary_terms(
+            tenant_id=tenant_id,
             glossary_id=glossary_id,
             search=search,
             status=status,
@@ -320,6 +337,24 @@ async def list_terms(
     except Exception as e:
         logger.error("[API] 용어 목록 조회 실패 | error=%s", e)
         raise HTTPException(500, f"용어 목록 조회 실패: {e}")
+
+
+@router.get("/terms/search")
+async def search_terms_global(
+    request: Request,
+    query: str,
+    limit: int = 20,
+):
+    """테넌트 전체 용어집에서 용어 검색"""
+    try:
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.search_terms_across_glossaries(
+            tenant_id=tenant_id,
+            query=query,
+            limit=limit,
+        )
+    except Exception as e:
+        raise HTTPException(500, f"용어 검색 실패: {e}")
 
 
 @router.post("/{glossary_id}/terms/bulk-upload")
@@ -331,7 +366,9 @@ async def bulk_upload_terms(
     """표준 용어 사전 파일 업로드 및 구조 분석"""
     logger.info("[API] 용어 일괄 업로드 | glossary=%s | file_count=%d", glossary_id, len(files))
     try:
+        tenant_id = resolve_tenant_id(request)
         return await glossary_bulk_service.parse_uploaded_files(
+            tenant_id=tenant_id,
             files=files,
             api_key=_extract_optional_api_key(request),
         )
@@ -356,7 +393,9 @@ async def bulk_extract_terms(
         body.use_ai_enrichment,
     )
     try:
+        tenant_id = resolve_tenant_id(request)
         return await glossary_bulk_service.extract_term_candidates(
+            tenant_id=tenant_id,
             session_id=body.session_id,
             confirmed_mapping=body.confirmed_mapping,
             confirmed_joins=body.confirmed_joins,
@@ -381,8 +420,10 @@ async def bulk_extract_stream(
     """AI 보강 추출 진행률 스트리밍"""
     logger.info("[API] 용어 일괄 추출 스트리밍 | glossary=%s | session=%s", glossary_id, session_id)
     stream_payload = _parse_stream_payload(payload)
+    tenant_id = resolve_tenant_id(request)
     return StreamingResponse(
         glossary_bulk_service.extract_with_streaming(
+            tenant_id=tenant_id,
             session_id=session_id,
             confirmed_mapping=stream_payload.get("confirmed_mapping") or {},
             confirmed_joins=stream_payload.get("confirmed_joins") or [],
@@ -394,11 +435,13 @@ async def bulk_extract_stream(
 
 
 @router.post("/{glossary_id}/terms/bulk-import")
-async def bulk_import_terms(glossary_id: str, body: BulkImportRequest):
+async def bulk_import_terms(glossary_id: str, body: BulkImportRequest, request: Request):
     """추출된 용어 후보를 일괄 가져오기"""
     logger.info("[API] 용어 일괄 가져오기 | glossary=%s | terms=%d", glossary_id, len(body.terms))
     try:
+        tenant_id = resolve_tenant_id(request)
         return await glossary_bulk_service.bulk_create_terms(
+            tenant_id=tenant_id,
             glossary_id=glossary_id,
             terms=[term.model_dump() for term in body.terms],
             unmapped_columns_reminder=body.unmapped_columns_reminder,
@@ -411,11 +454,12 @@ async def bulk_import_terms(glossary_id: str, body: BulkImportRequest):
 
 
 @router.delete("/{glossary_id}/terms/bulk-rollback/{batch_id}")
-async def bulk_rollback(glossary_id: str, batch_id: str):
+async def bulk_rollback(glossary_id: str, batch_id: str, request: Request):
     """특정 batch_id로 생성된 용어 일괄 롤백"""
     logger.info("[API] 용어 일괄 롤백 | glossary=%s | batch=%s", glossary_id, batch_id)
     try:
-        return await glossary_bulk_service.rollback_batch(glossary_id, batch_id)
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_bulk_service.rollback_batch(tenant_id, glossary_id, batch_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -424,10 +468,11 @@ async def bulk_rollback(glossary_id: str, batch_id: str):
 
 
 @router.post("/{glossary_id}/terms")
-async def create_term(glossary_id: str, body: TermCreate):
+async def create_term(glossary_id: str, body: TermCreate, request: Request):
     """새 용어 생성"""
     logger.info("[API] 용어 생성 | glossary=%s | name=%s", glossary_id, body.name)
     try:
+        tenant_id = resolve_tenant_id(request)
         term_data = {
             "name": body.name,
             "description": body.description,
@@ -439,7 +484,7 @@ async def create_term(glossary_id: str, body: TermCreate):
             "reviewers": body.reviewers,
             "tags": body.tags,
         }
-        return await glossary_manage_service.create_new_term(glossary_id, term_data)
+        return await glossary_manage_service.create_new_term(tenant_id, glossary_id, term_data)
     except ResourceNotFoundError as exc:
         raise HTTPException(404, str(exc))
     except ResourceConflictError as exc:
@@ -450,11 +495,12 @@ async def create_term(glossary_id: str, body: TermCreate):
 
 
 @router.get("/{glossary_id}/terms/{term_id}")
-async def get_term(glossary_id: str, term_id: str):
+async def get_term(glossary_id: str, term_id: str, request: Request):
     """특정 용어 상세 조회"""
     logger.info("[API] 용어 상세 조회 | term=%s", term_id)
     try:
-        result = await glossary_manage_service.fetch_term_by_id(glossary_id, term_id)
+        tenant_id = resolve_tenant_id(request)
+        result = await glossary_manage_service.fetch_term_by_id(tenant_id, glossary_id, term_id)
         if result is None:
             raise HTTPException(404, "용어를 찾을 수 없습니다.")
         return result
@@ -466,10 +512,11 @@ async def get_term(glossary_id: str, term_id: str):
 
 
 @router.put("/{glossary_id}/terms/{term_id}")
-async def update_term(glossary_id: str, term_id: str, body: TermUpdate):
+async def update_term(glossary_id: str, term_id: str, body: TermUpdate, request: Request):
     """용어 정보 수정"""
     logger.info("[API] 용어 수정 | term=%s", term_id)
     try:
+        tenant_id = resolve_tenant_id(request)
         term_data = {
             "name": body.name,
             "description": body.description,
@@ -481,7 +528,7 @@ async def update_term(glossary_id: str, term_id: str, body: TermUpdate):
             "reviewers": body.reviewers,
             "tags": body.tags,
         }
-        result = await glossary_manage_service.update_term_info(glossary_id, term_id, term_data)
+        result = await glossary_manage_service.update_term_info(tenant_id, glossary_id, term_id, term_data)
         if not result.get("updated"):
             raise HTTPException(404, "용어를 찾을 수 없습니다.")
         return result
@@ -495,11 +542,12 @@ async def update_term(glossary_id: str, term_id: str, body: TermUpdate):
 
 
 @router.delete("/{glossary_id}/terms/{term_id}")
-async def delete_term(glossary_id: str, term_id: str):
+async def delete_term(glossary_id: str, term_id: str, request: Request):
     """용어 삭제"""
     logger.info("[API] 용어 삭제 | term=%s", term_id)
     try:
-        return await glossary_manage_service.delete_term_by_id(glossary_id, term_id)
+        tenant_id = resolve_tenant_id(request)
+        return await glossary_manage_service.delete_term_by_id(tenant_id, glossary_id, term_id)
     except Exception as e:
         logger.error("[API] 용어 삭제 실패 | error=%s", e)
         raise HTTPException(500, f"용어 삭제 실패: {e}")

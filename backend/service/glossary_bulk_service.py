@@ -444,11 +444,13 @@ def cleanup_expired_sessions() -> int:
     return _session_store.cleanup_expired()
 
 
-def _get_session_or_404(session_id: str) -> dict[str, Any]:
+def _get_session_or_404(session_id: str, tenant_id: str) -> dict[str, Any]:
     cleanup_expired_sessions()
     session = _session_store.get(session_id)
     if session is None:
         raise HTTPException(404, "일괄 업로드 세션을 찾을 수 없거나 만료되었습니다.")
+    if session.get("tenant_id") != tenant_id:
+        raise HTTPException(403, "다른 테넌트의 일괄 업로드 세션에는 접근할 수 없습니다.")
     return session
 
 
@@ -579,7 +581,7 @@ async def analyze_file_structure(parsed_files: list[dict[str, Any]], api_key: st
         return heuristic_result
 
 
-async def parse_uploaded_files(files: list[UploadFile], api_key: str = "") -> dict[str, Any]:
+async def parse_uploaded_files(tenant_id: str, files: list[UploadFile], api_key: str = "") -> dict[str, Any]:
     cleanup_expired_sessions()
     if not files:
         raise HTTPException(400, "업로드할 파일을 선택해주세요.")
@@ -608,6 +610,21 @@ async def parse_uploaded_files(files: list[UploadFile], api_key: str = "") -> di
                     dtype=str,
                     keep_default_na=False,
                 )
+            elif lowered.endswith(".txt"):
+                detected_encoding = _detect_csv_encoding(raw_bytes)
+                try:
+                    dataframe = pd.read_csv(
+                        io.BytesIO(raw_bytes),
+                        encoding=detected_encoding,
+                        sep=None,
+                        engine="python",
+                        dtype=str,
+                        keep_default_na=False,
+                    )
+                except Exception:
+                    text = raw_bytes.decode(detected_encoding, errors="replace")
+                    lines = [line.strip() for line in text.splitlines() if line.strip()]
+                    dataframe = pd.DataFrame({"text": lines})
             else:
                 raise HTTPException(400, f"지원하지 않는 파일 형식입니다: {filename}")
         except HTTPException:
@@ -646,6 +663,7 @@ async def parse_uploaded_files(files: list[UploadFile], api_key: str = "") -> di
 
     session_id = str(uuid.uuid4())
     _session_store.save(session_id, {
+        "tenant_id": tenant_id,
         "created_at": _utc_now(),
         "files": parsed_files,
         "analysis": analysis,
@@ -1081,6 +1099,7 @@ def _request_signature(
 
 
 async def extract_term_candidates(
+    tenant_id: str,
     session_id: str,
     confirmed_mapping: dict[str, Any],
     confirmed_joins: list[dict[str, Any]],
@@ -1088,7 +1107,7 @@ async def extract_term_candidates(
     use_ai_enrichment: bool,
     api_key: str = "",
 ) -> dict[str, Any]:
-    session = _get_session_or_404(session_id)
+    session = _get_session_or_404(session_id, tenant_id)
     current_request = {
         "confirmed_mapping": confirmed_mapping,
         "confirmed_joins": confirmed_joins,
@@ -1153,13 +1172,14 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
 
 
 async def extract_with_streaming(
+    tenant_id: str,
     session_id: str,
     confirmed_mapping: Optional[dict[str, Any]] = None,
     confirmed_joins: Optional[list[dict[str, Any]]] = None,
     value_transforms: Optional[dict[str, Any]] = None,
     api_key: str = "",
 ) -> AsyncGenerator[str, None]:
-    session = _get_session_or_404(session_id)
+    session = _get_session_or_404(session_id, tenant_id)
     last_request = session.get("last_extract_request") or {}
 
     effective_mapping = confirmed_mapping or last_request.get("confirmed_mapping") or {}
@@ -1246,7 +1266,7 @@ def _sanitize_import_term(term: dict[str, Any], batch_id: str) -> dict[str, Any]
     }
 
 
-async def _fetch_existing_term_names(glossary_id: str, names: list[str]) -> set[str]:
+async def _fetch_existing_term_names(tenant_id: str, glossary_id: str, names: list[str]) -> set[str]:
     if not names:
         return set()
     async with DatabaseClient.connection() as conn:
@@ -1256,14 +1276,21 @@ async def _fetch_existing_term_names(glossary_id: str, names: list[str]) -> set[
             FROM public.terms
             WHERE glossary_id = $1::uuid
               AND name = ANY($2::text[])
+              AND EXISTS (
+                SELECT 1
+                FROM public.glossaries g
+                WHERE g.id = terms.glossary_id
+                  AND g.tenant_id = $3::text
+              )
             """,
             glossary_id,
             names,
+            tenant_id,
         )
     return {row["name"] for row in rows if row.get("name")}
 
 
-async def _fetch_existing_domain_names(names: list[str]) -> set[str]:
+async def _fetch_existing_domain_names(tenant_id: str, names: list[str]) -> set[str]:
     if not names:
         return set()
     async with DatabaseClient.connection() as conn:
@@ -1271,14 +1298,16 @@ async def _fetch_existing_domain_names(names: list[str]) -> set[str]:
             """
             SELECT name
             FROM public.domains
-            WHERE name = ANY($1::text[])
+            WHERE tenant_id = $1::text
+              AND name = ANY($2::text[])
             """,
+            tenant_id,
             names,
         )
     return {row["name"] for row in rows if row.get("name")}
 
 
-async def _insert_term_chunk(glossary_id: str, batch_id: str, terms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def _insert_term_chunk(tenant_id: str, glossary_id: str, batch_id: str, terms: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not terms:
         return []
     created_rows: list[dict[str, Any]] = []
@@ -1287,6 +1316,7 @@ async def _insert_term_chunk(glossary_id: str, batch_id: str, terms: list[dict[s
             for term in terms:
                 result = await insert_term_record(
                     conn,
+                    tenant_id,
                     glossary_id,
                     {
                         **term,
@@ -1299,6 +1329,7 @@ async def _insert_term_chunk(glossary_id: str, batch_id: str, terms: list[dict[s
 
 
 async def bulk_create_terms(
+    tenant_id: str,
     glossary_id: str,
     terms: list[dict[str, Any]],
     unmapped_columns_reminder: Optional[list[str]] = None,
@@ -1316,7 +1347,7 @@ async def bulk_create_terms(
         sanitized_chunk = [_sanitize_import_term(term, batch_id) for term in chunk]
 
         chunk_names = _dedupe_strings(item["name"] for item in sanitized_chunk)
-        existing_names = await _fetch_existing_term_names(glossary_id, chunk_names)
+        existing_names = await _fetch_existing_term_names(tenant_id, glossary_id, chunk_names)
         creatable_terms: list[dict[str, Any]] = []
 
         for term in sanitized_chunk:
@@ -1332,9 +1363,9 @@ async def bulk_create_terms(
             creatable_terms.append(term)
 
         chunk_domain_names = _dedupe_strings(domain for item in creatable_terms for domain in item["domains"])
-        existing_domains_before_chunk = await _fetch_existing_domain_names(chunk_domain_names)
+        existing_domains_before_chunk = await _fetch_existing_domain_names(tenant_id, chunk_domain_names)
         try:
-            inserted_rows = await _insert_term_chunk(glossary_id, batch_id, creatable_terms)
+            inserted_rows = await _insert_term_chunk(tenant_id, glossary_id, batch_id, creatable_terms)
         except Exception as exc:
             total_skipped += len(creatable_terms)
             for term in creatable_terms:
@@ -1378,7 +1409,7 @@ async def bulk_create_terms(
     }
 
 
-async def rollback_batch(glossary_id: str, batch_id: str) -> dict[str, Any]:
+async def rollback_batch(tenant_id: str, glossary_id: str, batch_id: str) -> dict[str, Any]:
     async with DatabaseClient.connection() as conn:
         row = await conn.fetchrow(
             """
@@ -1386,6 +1417,12 @@ async def rollback_batch(glossary_id: str, batch_id: str) -> dict[str, Any]:
                 DELETE FROM public.terms
                 WHERE glossary_id = $1::uuid
                   AND batch_id = $2::uuid
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.glossaries g
+                    WHERE g.id = terms.glossary_id
+                      AND g.tenant_id = $3::text
+                  )
                 RETURNING id
             )
             SELECT COUNT(*)::int AS deleted
@@ -1393,5 +1430,6 @@ async def rollback_batch(glossary_id: str, batch_id: str) -> dict[str, Any]:
             """,
             glossary_id,
             batch_id,
+            tenant_id,
         )
     return {"deleted": row["deleted"] if row else 0, "batch_id": batch_id}
